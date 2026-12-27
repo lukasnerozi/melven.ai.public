@@ -1,0 +1,42 @@
+> Rode no shell: curl -s https://example.com -o ./pagina2.html
+
+○ Thought for 4.6s (Target environment requires executing a network retriev...)
+● Ran (curl -s https://example.com -o ./pagina2.html) (ctrl+o to expand)
+
+Command
+────────────────────────────────────────────────────────────────────────────────
+
+Requesting permission for:
+   curl -s https://example.com -o ./pagina2.html
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with
+'curl -s https://example.com -o ./pagina2.html'
+  3. Yes, and always allow for commands that start with 'curl -s
+https://example.com -o ./pagina2.html' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                Gemini Carbon · high · ⚑ 1 needs you · alt+[ agents
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
