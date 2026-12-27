@@ -18,6 +18,7 @@ To build with X11 support, add `--features x11`. It also needs the development f
 
 - Use what the agent already offers instead of building a copy of it.
 - No `unsafe` code.
+- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org): `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `ci:`, `chore:`.
 - Clippy passes without warnings, and a bug fix comes with a test when it can.
 - The text people see in the app is in English. Most code comments are in Portuguese for now; new ones can be in English.
 - Colors, shadows and shared components live in `src/ds.rs`.

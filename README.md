@@ -31,23 +31,33 @@ Melven does not replace the agents. It runs the ones already installed on your c
 - Opening a folder never runs the programs that its Git settings ask for.
 - The browser panel uses its own profile, separate from your browser. Downloads, uploads and permission requests are denied.
 
-## Run it
+## Install
 
-There is no download yet, so you build it from the source. You need:
+You need:
 
-- Linux with Wayland (macOS and Windows are not supported yet)
-- [Rust](https://rustup.rs) 1.100 or newer
+- A Linux system from 2022 or newer, such as Ubuntu 22.04, on a 64-bit Intel or AMD computer
 - `tmux`, where the agents run
 - At least one agent installed and signed in: Claude Code, Antigravity CLI, Codex or Ollama
 - PipeWire, to talk by voice
 - Chrome, Chromium or Brave, for the browser panel
+
+Download the AppImage from the [latest release](https://github.com/lukasnerozi/melven.ai.public/releases/latest), allow it to run and open it:
+
+```sh
+chmod +x Melven-*.AppImage
+./Melven-*.AppImage
+```
+
+### Build from the source
+
+You also need [Rust](https://rustup.rs) 1.100 or newer and the libraries listed in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```sh
 cargo build --release
 target/release/melven
 ```
 
-To open a folder directly, use `target/release/melven path/to/project`. Press <kbd>F1</kbd> in the app for help.
+To open a folder directly, add its path to the command. Press <kbd>F1</kbd> in the app for help.
 
 ## Shortcuts
 
