@@ -4,7 +4,7 @@
 
 A desktop app to talk to Claude, Antigravity, Codex and Ollama in one window, by typing or by voice.
 
-**Available for Linux first. macOS and Windows versions come later.**
+**Available for Linux. Coming soon to macOS and Windows.**
 
 Melven does not replace the agents. It runs the ones already installed on your computer, with your own account, and shows everything they do.
 
