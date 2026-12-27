@@ -8,7 +8,7 @@ A desktop app to talk to Claude, Antigravity, Codex and Ollama in one window, by
 
 Melven does not replace the agents. It runs the ones already installed on your computer, with your own account, and shows everything they do.
 
-![A room with three agents, each one a glass orb in its own color](assets/readme/room.webp)
+![A room with three agents, each one a glass orb in its own color](assets/readme/room-light.webp)
 
 ## What it does
 
