@@ -15,8 +15,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev tmux
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: cargo clippy --locked --all-targets --features x11 -- -D warnings
-      # These two need a graphics card, which the runner does not have. Run them on your computer.
+      - run: cargo test --locked --features x11 -- --skip live::tests
+      # These open Chrome, so one at a time: together they are too much for the runner.
+      # The two skipped need a graphics card, which it does not have. Run them on your computer.
       - run: >
-          cargo test --locked --features x11 --
+          cargo test --locked --features x11 live::tests --
+          --test-threads=1
           --skip a_page_can_use_webgl
           --skip a_fast_mouse_leaves_time_to_draw

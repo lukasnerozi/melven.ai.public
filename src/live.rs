@@ -1196,7 +1196,7 @@ mod tests {
     /// Lê as novidades até uma servir.
     fn until<T>(rx: &smol::channel::Receiver<News>, mut f: impl FnMut(&News) -> Option<T>) -> Option<T> {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(10) {
+        while start.elapsed() < Duration::from_secs(30) {
             match rx.try_recv() {
                 Ok(n) => {
                     if let Some(t) = f(&n) {
