@@ -1,0 +1,5 @@
+#!/bin/sh
+here=$(dirname "$(readlink -f "$0")")
+# These belong to the AppImage. The agents and terminals opened by Melven must not inherit them.
+unset APPDIR APPIMAGE ARGV0 OWD
+exec "$here/usr/bin/melven" "$@"

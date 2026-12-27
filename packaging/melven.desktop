@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Melven
+Comment=Chat with Claude, Codex, Antigravity and Ollama
+Exec=melven
+Icon=melven
+Terminal=false
+Categories=Development;
+StartupWMClass=melven
+StartupNotify=true

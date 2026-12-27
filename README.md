@@ -2,7 +2,9 @@
 
 # Melven
 
-A Linux desktop app to talk to Claude, Antigravity, Codex and Ollama in one window, by typing or by voice.
+A desktop app to talk to Claude, Antigravity, Codex and Ollama in one window, by typing or by voice.
+
+**Available for Linux first. macOS and Windows versions come later.**
 
 Melven does not replace the agents. It runs the ones already installed on your computer, with your own account, and shows everything they do.
 
@@ -33,7 +35,7 @@ Melven does not replace the agents. It runs the ones already installed on your c
 
 There is no download yet, so you build it from the source. You need:
 
-- Linux with Wayland
+- Linux with Wayland (macOS and Windows are not supported yet)
 - [Rust](https://rustup.rs) 1.100 or newer
 - `tmux`, where the agents run
 - At least one agent installed and signed in: Claude Code, Antigravity CLI, Codex or Ollama
