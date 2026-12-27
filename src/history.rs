@@ -150,6 +150,13 @@ impl Render for History {
                     linear_color_stop(d.surface, 0.45),
                     linear_color_stop(d.surface.opacity(0.), 1.),
                 )))
+                // esse degradê cobre a queda da sombra da barra da janela só na largura da coluna, com
+                // um corte seco nos lados: a mesma sombra volta por cima, passando das bordas do recorte
+                .when(!crate::native_titlebar(), |s| {
+                    s.child(div().absolute().inset_0().overflow_hidden().child(
+                        div().absolute().top(px(-32.)).left(px(-40.)).right(px(-40.)).h(px(32.)).shadow(d.shadow_drop()),
+                    ))
+                })
             })
     }
 }
