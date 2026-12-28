@@ -254,11 +254,32 @@ impl Live {
 /// vem quando ele termina, e nunca vem se ele fechar antes.
 #[derive(Default)]
 pub struct Held {
-    /// toda fala já mostrada ou gravada: de quem é, as letras dela, e se a gravação já a trouxe
-    known: Vec<(bool, String, bool)>,
+    /// toda fala já mostrada ou gravada
+    known: Vec<Said>,
     /// a leitura anterior, e a última que ficou igual em duas seguidas
     before: Vec<Line>,
     steady: Vec<Line>,
+}
+
+struct Said {
+    user: bool,
+    /// como está no chat
+    text: String,
+    letters: String,
+    /// a gravação já a trouxe
+    saved: bool,
+}
+
+impl Said {
+    /// A versão inteira de uma fala que a tela só mostrou até o fim da primeira linha.
+    fn grow(&mut self, letters: String, text: &str) -> Option<Ev> {
+        if letters.len() <= self.letters.len() || !letters.starts_with(&self.letters) {
+            return None;
+        }
+        self.letters = letters;
+        let old = std::mem::replace(&mut self.text, text.into());
+        Some(Ev::TalkWhole(self.user, old, text.into()))
+    }
 }
 
 /// O texto sem os endereços dos links, como a tela mostra.
@@ -280,19 +301,19 @@ fn alike(a: &str, b: &str) -> bool {
 }
 
 impl Held {
-    /// Uma fala que veio da gravação: some se a tela já a mostrou.
+    /// Uma fala que veio da gravação: some se a tela já a mostrou, ou completa a que ficou cortada.
     pub fn settle(&mut self, e: Ev) -> Option<Ev> {
-        let Ev::Talk(user, t) = &e else { return Some(e) };
-        let t = letters(&no_links(t));
-        let open = |k: &(bool, String, bool)| k.0 == *user && !k.2;
-        let at = self.known.iter().position(|k| open(k) && k.1 == t);
-        match at.or_else(|| self.known.iter().position(|k| open(k) && alike(&k.1, &t))) {
+        let Ev::Talk(user, text) = &e else { return Some(e) };
+        let t = letters(&no_links(text));
+        let open = |k: &Said| k.user == *user && !k.saved;
+        let at = self.known.iter().position(|k| open(k) && k.letters == t);
+        match at.or_else(|| self.known.iter().position(|k| open(k) && alike(&k.letters, &t))) {
             Some(i) => {
-                self.known[i].2 = true;
-                None
+                self.known[i].saved = true;
+                self.known[i].grow(t, text)
             }
             None => {
-                self.known.push((*user, t, true));
+                self.known.push(Said { user: *user, text: text.clone(), letters: t, saved: true });
                 Some(e)
             }
         }
@@ -318,18 +339,19 @@ impl Held {
             let text = letters(&no_links(&line.1));
             let find = |exact: bool| {
                 (0..used.len()).find(|k| {
-                    let (user, t, _) = &self.known[*k];
-                    !used[*k] && *user == line.0 && if exact { *t == text } else { alike(t, &text) }
+                    let k = (&self.known[*k], used[*k]);
+                    !k.1 && k.0.user == line.0 && if exact { k.0.letters == text } else { alike(&k.0.letters, &text) }
                 })
             };
             let at = find(true).or_else(|| find(false));
             // a mesma frase dita outra vez, com a primeira já fora da tela
             let again = working && kept.is_some_and(|n| i >= n) && count(&now, line) > count(&old, line);
-            if let Some(k) = at.filter(|k| !again || !self.known[*k].2) {
+            if let Some(k) = at.filter(|k| !again || !self.known[*k].saved) {
                 used[k] = true;
+                out.extend(self.known[k].grow(text, &line.1));
                 continue;
             }
-            self.known.push((line.0, text, false));
+            self.known.push(Said { user: line.0, text: line.1.clone(), letters: text, saved: false });
             used.push(true);
             out.push(Ev::Talk(line.0, line.1.clone()));
         }
@@ -386,6 +408,24 @@ mod tests {
         // o que a tela não mostrou vem da gravação, uma vez só
         assert!(h.settle(Ev::Talk(true, "Valeu!".into())).is_some());
         assert!(held(&mut h, "User (voice): O que é um\nabacaxi?\n\nUser (voice): Valeu!", false).is_empty());
+    }
+
+    #[test]
+    fn a_line_cut_by_the_screen_is_completed() {
+        let cut = "Claude (voice): Deixa eu olhar a pasta. Ainda falta uma parte: os testes";
+        let whole = "Deixa eu olhar a pasta. Ainda falta uma parte: os testes ainda rodam, e aviso no fim.";
+        let grown = format!("TalkWhole(false, {:?}, {whole:?})", &cut[16..]);
+        // a tela mostra o resto depois, já com outra fala embaixo; a gravação não repete nada
+        let mut h = Held::default();
+        assert_eq!(held(&mut h, &format!("{cut}\n\nUser (voice): Tá."), true).len(), 2);
+        let after = format!("{cut}\nainda rodam, e aviso no fim.\n\nUser (voice): Tá.");
+        assert_eq!(held(&mut h, &after, true), std::slice::from_ref(&grown));
+        assert!(h.settle(Ev::Talk(false, whole.into())).is_none());
+        // a tela nunca mostra o resto: quem completa é a gravação, e a tela cortada não encolhe a fala
+        let mut h = Held::default();
+        assert_eq!(held(&mut h, cut, true).len(), 1);
+        assert_eq!(format!("{:?}", h.settle(Ev::Talk(false, whole.into())).unwrap()), grown);
+        assert!(held(&mut h, &format!("{cut}\n\nUser (voice): Tá."), true).iter().all(|e| e.contains("Tá.")));
     }
 
     #[test]

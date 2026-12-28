@@ -76,11 +76,12 @@ impl History {
     }
 
     /// Um quadro da rolagem.
-    fn follow(&mut self, fx: &crate::ds::Fx) {
+    fn follow(&mut self, fx: &crate::ds::Fx, back: bool) {
         let now = Instant::now();
         let real = -f32::from(self.scroll.offset().y);
         let left = f32::from(self.scroll.max_offset().y).abs() - real;
-        if self.snap.is_some_and(|t| now < t) {
+        // de volta à janela: quem estava no fim já aparece no fim
+        if self.snap.is_some_and(|t| now < t) || (back && self.stick && !self.still) {
             self.stick = true;
             self.scroll.scroll_to_bottom();
             self.glide.jump(real);
@@ -113,7 +114,7 @@ impl Render for History {
         let (items, moving) = app
             .update(cx, |app, cx| {
                 let before = app.fx.take_busy();
-                self.follow(&app.fx);
+                self.follow(&app.fx, app.snapping());
                 let items = app.store.get(&id).map(|chat| app.render_items(chat, true, cx)).unwrap_or_default();
                 let moving = app.fx.take_busy();
                 if before || moving {

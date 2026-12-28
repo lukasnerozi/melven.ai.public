@@ -219,7 +219,7 @@ impl Files {
             *p = to;
         }
         if let Some(dir) = new.parent().filter(|d| self.children.contains_key(*d)) {
-            self.children.insert(dir.into(), list(dir));
+            self.children.insert(dir.into(), list(dir, super::hidden()));
         }
         again
     }
@@ -293,8 +293,8 @@ impl MelvenApp {
             Ok(new) => {
                 self.stop_naming(window, cx);
                 self.files_renamed(&old, &new, window, cx);
-                if name.starts_with('.') {
-                    self.files.acts.note = Some(format!("Renamed to “{name}”. Names starting with a dot are not listed here."));
+                if name.starts_with('.') && !super::hidden() {
+                    self.files.acts.note = Some(format!("Renamed to “{name}”. To see it here, right-click the list and turn on “Show hidden files”."));
                 }
             }
             // continua no campo, para corrigir
@@ -464,6 +464,9 @@ impl MelvenApp {
                 this.files.ask_error = false;
             }));
         }
+        if !menu.file {
+            items.push(("Show hidden files", "file", true, |this, _, _, cx| this.toggle_hidden(cx)));
+        }
         let mut list = div()
             .w(px(WIDTH))
             .p(px(6.))
@@ -482,6 +485,8 @@ impl MelvenApp {
             list = list.child(if on {
                 crate::menu_item_tone(label, danger, &d).child(glyph).child(label).when(label == "Format file", |s| {
                     s.child(div().flex_1()).child(crate::kbd("Shift+Alt+F", &d))
+                }).when(label == "Show hidden files" && super::hidden(), |s| {
+                    s.child(div().flex_1()).child(icon("check", 16., d.icon_default))
                 }).on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     // durante a saída do menu, o segundo clique não conta

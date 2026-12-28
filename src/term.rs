@@ -753,6 +753,7 @@ fn claude_task(asked: &str, r: &Value) -> Option<Ev> {
 fn claude_line(o: &Value) -> Vec<Ev> {
     match (text(&o["type"]), text(&o["subtype"])) {
         ("system", "voice_call_talk") => return claude_talk(text(&o["content"])).into_iter().collect(),
+        ("ai-title", _) => return vec![Ev::Title(text(&o["aiTitle"]).into())],
         ("queue-operation", _) => return claude_ended(text(&o["content"])).into_iter().collect(),
         _ => {}
     }

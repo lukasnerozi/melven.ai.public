@@ -4037,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "melven"
-version = "0.68.1"
+version = "0.69.1"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",

@@ -21,6 +21,8 @@ pub enum Ev {
     /// Ollama: a resposta completa, para guardar no histórico
     History(Value),
     Model(String),
+    /// o título que o agente deu à conversa
+    Title(String),
     Status(String),
     /// mensagem da pessoa que apareceu no terminal
     User(String),
@@ -32,6 +34,8 @@ pub enum Ev {
     TalkMore(String),
     /// a última fala deste lado, corrigida ou com mais palavras
     TalkNow(bool, String),
+    /// a fala que a tela mostrou cortada, e ela inteira
+    TalkWhole(bool, String, String),
     /// comando que ficou rodando em segundo plano, ou que terminou
     Task(crate::services::Task),
     /// a voz do agente ligou ou desligou

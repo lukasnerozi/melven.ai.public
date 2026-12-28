@@ -228,6 +228,9 @@ impl Default for Files {
         if let Some(on) = all.as_ref().and_then(|all| all["stacked"].as_bool()) {
             changes::STACKED.store(on, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Some(on) = all.as_ref().and_then(|all| all["hidden_files"].as_bool()) {
+            HIDDEN.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
         Self {
             open: false,
             width: saved("width").map_or(WIDTH, |w| w.clamp(MIN, 4000.)),
@@ -290,8 +293,16 @@ fn fit(width: f32, room: f32) -> f32 {
     width.min(room - CHAT).max(MIN)
 }
 
-/// Pastas primeiro, depois arquivos, sem os ocultos. Pasta ilegível fica vazia.
-fn list(dir: &Path) -> Vec<Entry> {
+/// A árvore mostra os arquivos que começam com ponto? Vale para todos os projetos.
+static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn hidden() -> bool {
+    HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Pastas primeiro, depois arquivos; os ocultos só com `all`. A `.git` nunca aparece: mexer nela à mão
+/// estraga o repositório. Pasta ilegível fica vazia.
+fn list(dir: &Path, all: bool) -> Vec<Entry> {
     let mut out: Vec<Entry> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -299,7 +310,7 @@ fn list(dir: &Path) -> Vec<Entry> {
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
-            (!name.starts_with('.')).then(|| Entry { dir: path.is_dir(), path, name })
+            (name != ".git" && (all || !name.starts_with('.'))).then(|| Entry { dir: path.is_dir(), path, name })
         })
         .collect();
     out.sort_by_cached_key(|e| (!e.dir, e.name.to_lowercase()));
@@ -708,7 +719,7 @@ impl MelvenApp {
                     return;
                 };
                 let (lists, seen, page) = smol::unblock(move || {
-                    let lists: Vec<_> = dirs.into_iter().map(|d| (d.clone(), list(&d))).collect();
+                    let lists: Vec<_> = dirs.into_iter().map(|d| (d.clone(), list(&d, hidden()))).collect();
                     let seen: Vec<_> = open.into_iter().map(|f| (changed(&f), f)).collect();
                     (lists, seen, page.map(|p| (preview::stamp(&p), p)))
                 })
@@ -798,7 +809,7 @@ impl MelvenApp {
     fn open_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let from = dir.clone();
-            let entries = smol::unblock(move || list(&from)).await;
+            let entries = smol::unblock(move || list(&from, hidden())).await;
             let _ = this.update(cx, |this, cx| {
                 // o workspace pode ter mudado enquanto lia
                 if this.files.holds(&dir) {
@@ -1374,9 +1385,17 @@ impl MelvenApp {
         }
     }
 
+    /// Mostra ou esconde os arquivos que começam com ponto, e relê as pastas abertas.
+    fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        HIDDEN.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+        self.files.watch = None;
+        self.save_panel();
+        cx.notify();
+    }
+
     pub(crate) fn save_panel(&self) {
         let f = &self.files;
-        let all = serde_json::json!({ "width": f.width.round(), "split": f.split, "icons": filetype::pack().name(), "stacked": changes::stacked(), "companions": pets::kind().name(), "orb": orbs::names()[orbs::chosen()] });
+        let all = serde_json::json!({ "width": f.width.round(), "split": f.split, "icons": filetype::pack().name(), "stacked": changes::stacked(), "hidden_files": hidden(), "companions": pets::kind().name(), "orb": orbs::names()[orbs::chosen()] });
         let _ = crate::store::replace(&prefs(), all.to_string().as_bytes());
     }
 
@@ -2041,18 +2060,30 @@ mod tests {
         fs::create_dir_all(tmp.path().join("src/sub")).unwrap();
         fs::write(tmp.path().join("src/main.rs"), "").unwrap();
         let mut files = Files { root: tmp.path().into(), ..Default::default() };
-        files.children.insert(tmp.path().into(), list(tmp.path()));
+        files.children.insert(tmp.path().into(), list(tmp.path(), false));
         let fx = crate::ds::Fx::default();
         let names = |f: &Files| f.rows(&fx).0.iter().map(|r| format!("{}{}", r.level, r.entry.name)).collect::<Vec<_>>();
         assert_eq!(names(&files), ["0src", "0A.txt", "0b.txt"]);
         let src = tmp.path().join("src");
-        files.children.insert(src.clone(), list(&src));
+        files.children.insert(src.clone(), list(&src, false));
         files.expanded.insert(src);
         // no começo da animação ainda não aparece nada de dentro
         assert_eq!(names(&files), ["0src", "0A.txt", "0b.txt"]);
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(names(&files), ["0src", "1sub", "1main.rs", "0A.txt", "0b.txt"]);
         assert_eq!(files.rows(&fx).1, 5. * super::ROW);
+    }
+
+    #[test]
+    fn hidden_files_show_when_asked_except_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a.txt", ".env", ".git"] {
+            fs::write(tmp.path().join(name), "").unwrap();
+        }
+        fs::create_dir(tmp.path().join(".github")).unwrap();
+        let names = |all| list(tmp.path(), all).into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(false), ["a.txt"]);
+        assert_eq!(names(true), [".github", ".env", "a.txt"]);
     }
 
     #[test]

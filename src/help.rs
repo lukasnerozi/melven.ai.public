@@ -137,7 +137,7 @@ const TOPICS: &[Topic] = &[
         lead: "The panel on the right has what you need to follow the work without leaving Melven. Open it with the button in the top right corner.",
         parts: &[
             Part { photo: Some(Photo::Files), ..NONE },
-            Part { title: "Files", text: "Click a file to read or edit it. A dot marks what changed since the last commit. You can also drag a file from the list to the chat.", keys: &[("Save the file", "Ctrl S"), ("Format the file", "Shift Alt F")], ..NONE },
+            Part { title: "Files", text: "Click a file to read or edit it. A dot marks what changed since the last commit. You can also drag a file from the list to the chat. To see files like *.env*, right-click the list and turn on *Show hidden files*.", keys: &[("Save the file", "Ctrl S"), ("Format the file", "Shift Alt F")], ..NONE },
             Part { title: "Terminal", text: "A terminal in the folder of the project, for your own commands. Open more than one with the *+*. The agents do not see what happens in it.", photo: Some(Photo::Terminal), keys: &[("Copy", "Ctrl Shift C"), ("Paste", "Ctrl Shift V")], ..NONE },
         ],
     },

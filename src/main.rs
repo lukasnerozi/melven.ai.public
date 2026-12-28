@@ -118,6 +118,10 @@ pub struct MelvenApp {
     snap: std::cell::Cell<Option<std::time::Instant>>,
     /// até quando continuar redesenhando para alcançar texto que acabou de crescer
     settle: std::cell::Cell<Option<std::time::Instant>>,
+    /// desde quando há texto novo que a janela ainda não desenhou
+    undrawn: std::cell::Cell<Option<std::time::Instant>>,
+    /// quando a conversa aberta foi desenhada pela primeira vez
+    opened: std::cell::Cell<Option<std::time::Instant>>,
     side_shut: bool,
     /// o workspace aberto: a página de projetos dele, ou um projeto
     workspace: Option<String>,
@@ -224,6 +228,8 @@ impl MelvenApp {
             glide: Default::default(),
             snap: Default::default(),
             settle: Default::default(),
+            undrawn: Default::default(),
+            opened: Default::default(),
             side_shut: false,
             workspace,
             side,
@@ -329,6 +335,7 @@ impl MelvenApp {
         self.glide.to.set(f32::INFINITY);
         self.snap.set(soon(400));
         self.settle.set(soon(400));
+        self.opened.set(None);
         cx.notify();
     }
 
@@ -700,6 +707,13 @@ impl MelvenApp {
                 cx.notify();
                 return;
             }
+            Ev::Title(t) => {
+                if name_call(chat, &t) {
+                    self.save_chats(cx);
+                    cx.notify();
+                }
+                return;
+            }
             Ev::Context(n) => {
                 chat.context = n;
                 cx.notify();
@@ -741,7 +755,7 @@ impl MelvenApp {
                     self.toasts.error(format!("Couldn't save the chats. {e}"));
                 }
                 if self.current.as_deref() == Some(id) {
-                    self.settle.set(soon(400).max(self.settle.get()));
+                    self.follow_end();
                 }
                 cx.notify();
                 return;
@@ -749,7 +763,18 @@ impl MelvenApp {
             Ev::TalkNow(user, t) => {
                 fix_talk(chat, user, t);
                 if self.current.as_deref() == Some(id) {
-                    self.settle.set(soon(400).max(self.settle.get()));
+                    self.follow_end();
+                }
+                cx.notify();
+                return;
+            }
+            Ev::TalkWhole(user, old, t) => {
+                whole_talk(chat, user, &old, t);
+                if let Err(e) = self.store.save() {
+                    self.toasts.error(format!("Couldn't save the chats. {e}"));
+                }
+                if self.current.as_deref() == Some(id) {
+                    self.follow_end();
                 }
                 cx.notify();
                 return;
@@ -933,7 +958,7 @@ impl MelvenApp {
         if self.current.as_deref() == Some(id) {
             // só acompanha o fim se a pessoa não subiu para reler
             // (o texto novo leva até 1 s para aparecer inteiro)
-            self.settle.set(soon(400).max(self.settle.get()));
+            self.follow_end();
             if writing {
                 self.settle.set(soon(1400));
             }
@@ -944,6 +969,22 @@ impl MelvenApp {
     /// A resposta cresceu sozinha: acompanha o fim, se a pessoa não subiu para reler.
     pub(crate) fn follow_end(&self) {
         self.settle.set(soon(400).max(self.settle.get()));
+        self.undrawn.set(self.undrawn.get().or_else(|| soon(0)));
+    }
+
+    /// Com a janela escondida nada é desenhado, e as animações do que chegou começariam todas juntas na
+    /// volta: o texto já aparece inteiro, e no fim.
+    fn catch_up(&self) {
+        if self.undrawn.take().is_some_and(|t| t.elapsed().as_millis() > 500) {
+            self.reveals.borrow_mut().clear();
+            self.snap.set(soon(400));
+            self.settle.set(soon(400));
+        }
+    }
+
+    /// Acabou de abrir a conversa, ou de voltar para a janela: sem deslizar.
+    pub(crate) fn snapping(&self) -> bool {
+        self.snap.get().is_some_and(|t| std::time::Instant::now() < t)
     }
 
     /// Um quadro da rolagem do chat.
@@ -954,11 +995,12 @@ impl MelvenApp {
         if active(&self.settle) {
             self.fx.keep_going();
         }
-        if active(&self.snap) {
-            // o texto ainda está sendo medido: fica colado no fim (ou onde a rodinha pôs)
-            let goal = self.glide.to.get().min(max);
-            self.glide.at.set(goal);
-            self.scroll.set_offset(point(px(0.), px(-goal)));
+        if self.snapping() && self.glide.to.get().is_infinite() {
+            // o texto ainda está sendo medido: quem acha o fim é o próprio desenho deste quadro, porque o
+            // `max` daqui é o do quadro anterior
+            self.scroll.scroll_to_bottom();
+            self.glide.jump(max);
+            self.glide.to.set(f32::INFINITY);
             return;
         }
         self.glide.follow(&self.scroll, &self.fx);
@@ -1235,6 +1277,16 @@ impl MelvenApp {
             return div().into_any_element();
         };
         self.glide_chat();
+        // o `TextView` prepara textos longos (mais de 4 KB) fora da tela, e a conversa apareceria sem eles:
+        // ela entra já montada, em um décimo de segundo
+        let long = |i: &Item| matches!(i, Item::Turn { parts, .. } if parts.iter().any(|(_, t)| t.len() > 4096));
+        let opened = self.opened.get().or_else(|| soon(0));
+        self.opened.set(opened);
+        let since = opened.map_or(1000., |t| t.elapsed().as_millis() as f32);
+        let seen = if since < 130. && chat.items.iter().any(long) { ((since - 30.) / 100.).clamp(0., 1.) } else { 1. };
+        if seen < 1. {
+            self.fx.keep_going();
+        }
         let agent = chat.agent.clone();
         let mut thread = div()
             .v_flex()
@@ -1275,7 +1327,9 @@ impl MelvenApp {
             // a rodinha é tratada no conteúdo, antes da rolagem seca do GPUI
             .child(
                 div()
-                    .id("thread-in")
+                    // com o chat no nome: senão um texto longo mostra o da conversa anterior até ficar pronto
+                    .id(SharedString::from(format!("thread-{}", chat.id)))
+                    .when(seen < 1., |s| s.opacity(seen))
                     .v_flex()
                     .w_full()
                     .min_h_full()
@@ -1997,6 +2051,7 @@ pub fn dialog_bare(
 
 impl Render for MelvenApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.catch_up();
         if self
             .current
             .as_ref()
@@ -2229,6 +2284,30 @@ fn fix_talk(chat: &mut store::Chat, user: bool, new: String) {
     }
 }
 
+/// Numa conversa que começou por voz, a primeira fala costuma ser só um "oi": fica o título do agente,
+/// a não ser que a pessoa já tenha dado um nome.
+fn name_call(chat: &mut store::Chat, title: &str) -> bool {
+    let spoken = chat.items.iter().find_map(|i| if let Item::User { voice, .. } = i { Some(*voice) } else { None });
+    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+    if chat.titled || spoken != Some(true) || title.is_empty() || title == chat.title {
+        return false;
+    }
+    chat.title = title;
+    true
+}
+
+/// Troca a fala cortada pela inteira, mesmo que já haja outras depois dela.
+fn whole_talk(chat: &mut store::Chat, user: bool, old: &str, new: String) {
+    let cut = chat.items.iter_mut().rev().find_map(|i| match i {
+        Item::User { t, voice: true, .. } if user && t == old => Some(t),
+        Item::Turn { parts, .. } if !user => parts.iter_mut().rev().find(|(kind, t)| kind == "voice" && t == old).map(|(_, t)| t),
+        _ => None,
+    });
+    if let Some(t) = cut {
+        *t = new;
+    }
+}
+
 /// Completa a última fala do agente.
 fn more_talk(chat: &mut store::Chat, t: &str) {
     let last = chat.items.iter_mut().rev().find_map(|i| match i {
@@ -2427,7 +2506,7 @@ fn main() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, add_talk, spoken, store::Chat, typed, written};
+    use super::{Item, add_talk, name_call, whole_talk, spoken, store::Chat, typed, written};
 
     #[test]
     fn messages_sent_meanwhile_come_back_once() {
@@ -2471,6 +2550,34 @@ mod tests {
         }
         super::more_talk(&mut c, "que houve.");
         assert!(matches!(&c.items[0], Item::Turn { parts, .. } if parts[0].1 == "Vou verificar o que houve."));
+    }
+
+    #[test]
+    fn a_call_takes_the_title_the_agent_gave() {
+        let start = |voice| Chat {
+            title: "Oi, tudo bem?".into(),
+            items: vec![Item::User { t: "Oi, tudo bem?".into(), at: 0., voice, files: vec![] }],
+            ..Chat::default()
+        };
+        let mut c = start(true);
+        assert!(name_call(&mut c, "Receita de bolo") && c.title == "Receita de bolo");
+        // repetido, não grava de novo
+        assert!(!name_call(&mut c, "Receita de bolo") && !name_call(&mut c, " "));
+        // o nome dado pela pessoa e o das conversas escritas ficam
+        c.titled = true;
+        assert!(!name_call(&mut c, "Outro"));
+        assert!(!name_call(&mut start(false), "Receita de bolo"));
+    }
+
+    #[test]
+    fn a_cut_line_is_replaced_even_with_others_after() {
+        let mut c = Chat::default();
+        add_talk(&mut c, false, "Vou olhar a".into(), false);
+        add_talk(&mut c, true, "Tá".into(), false);
+        add_talk(&mut c, false, "Pronto".into(), false);
+        whole_talk(&mut c, false, "Vou olhar a", "Vou olhar a pasta".into());
+        assert!(matches!(&c.items[0], Item::Turn { parts, .. } if parts[0].1 == "Vou olhar a pasta"));
+        assert!(matches!(c.items.last(), Some(Item::Turn { parts, .. }) if parts[0].1 == "Pronto"));
     }
 
     #[test]
