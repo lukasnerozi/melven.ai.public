@@ -141,6 +141,11 @@ impl Ds {
         BoxShadow::new(px(x), px(y), shade(color)).blur_radius(px(blur / 2.))
     }
     /// `--shadow-ring`: 0 0 1.5px 0 (contorno)
+    /// A linha de 0,5 px das tabelas. O GPUI não desenha menos de um pixel da tela: a espessura vira metade da força.
+    pub fn hairline(&self) -> Hsla {
+        self.meter_track.opacity(0.5)
+    }
+
     fn ring_line(color: Hsla) -> BoxShadow {
         Self::css(0., 0., 1.5, color)
     }
@@ -201,7 +206,7 @@ thread_local! {
     static SHADE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
 }
 
-fn shade(mut c: Hsla) -> Hsla {
+pub fn shade(mut c: Hsla) -> Hsla {
     c.a *= SHADE.with(|k| k.get());
     c
 }
@@ -238,6 +243,16 @@ pub fn system_dark() -> bool {
         .unwrap_or(false)
 }
 
+/// Largura e altura do que se vê da janela: solta, ela tem uma sombra e um fio em volta, que também contam no tamanho.
+pub fn inside(window: &Window) -> (f32, f32) {
+    let (all, out) = (window.viewport_size(), gpui_kit::component::window_paddings(window));
+    let less = |a: Pixels, b: Pixels| {
+        let edge = |p: Pixels| if p > px(0.) { f32::from(p) + 1. } else { 0. };
+        edge(a) + edge(b)
+    };
+    (f32::from(all.width) - less(out.left, out.right), f32::from(all.height) - less(out.top, out.bottom))
+}
+
 pub fn set_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     cx.set_global(if dark { Ds::dark() } else { Ds::light() });
     let mode = if dark {
@@ -253,7 +268,8 @@ pub fn set_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     theme.background = d.surface;
     theme.foreground = d.text_primary;
     theme.muted_foreground = d.text_secondary;
-    theme.border = d.meter_track;
+    // as linhas entre as fileiras das tabelas do chat saem daqui; a grade dos gráficos tem a cor dela
+    theme.border = d.hairline();
     theme.chart_grid = d.meter_track;
     theme.table_hover = d.hover.opacity(0.5);
     // coluna dos números de linha na cor do painel de arquivos
@@ -320,12 +336,12 @@ macro_rules! embedded {
     };
 }
 embedded!(
-    "arrow", "caret", "chat", "check", "chevron", "close", "columns", "copy", "dots", "edit", "file", "folder",
+    "arrow", "caret", "chat", "check", "chevron", "close", "columns", "copy", "dash", "bolt", "book", "calendar", "car", "cart", "chartbar", "clock", "food", "gift", "heart", "home", "money", "plane", "star", "target", "trenddown", "trendup", "wallet", "dots", "edit", "file", "folder",
     "folderopen", "grid", "gridfill", "gear", "image", "list", "listfill", "logo", "mic", "micoff", "minimize", "nome",
-    "branch", "paste", "path", "ollama", "plus", "restore", "send", "sidebar", "sliders", "spinner", "stop", "terminal",
+    "branch", "paste", "path", "ollama", "opencode", "plus", "restore", "send", "sidebar", "sliders", "spinner", "stop", "terminal",
     "trash", "updown", "voice", "appearance", "appearancefill", "agents", "agentsfill", "alert",
     "pets", "petsfill", "orb", "orbfill", "slime", "slimefill", "back", "globe", "reload", "sun", "sunfill", "moon", "moonfill", "tipdown", "tipdownline", "tipup", "tipupline",
-    "tipleft", "tipleftline", "info", "success", "error", "folderplus", "chatplus", "petsplus", "search", "sort", "question", "keyboard",
+    "tipleft", "tipleftline", "info", "success", "error", "folderplus", "chatplus", "petsplus", "search", "sort", "question", "keyboard", "phone", "sound", "download", "fileplus",
 );
 
 pub struct AppAssets;
@@ -365,6 +381,7 @@ pub fn agent_name(agent: &str) -> &str {
         "codex" => "Codex",
         "gemini" => "Antigravity",
         "ollama" => "Ollama",
+        "opencode" => "OpenCode",
         other => other,
     }
 }
@@ -376,11 +393,11 @@ pub fn agent_logo(agent: &str, small: bool, d: &Ds) -> AnyElement {
 
 /// Dentro de um orbe, que é escuro nos dois temas.
 pub fn agent_logo_orb(agent: &str, side: f32) -> AnyElement {
-    if agent != "ollama" {
+    if !["ollama", "opencode"].contains(&agent) {
         return logo(agent, side, false, &Ds::dark());
     }
     // o traço dele enche o quadro; os outros têm folga
-    div().size(px(side)).flex().items_center().justify_center().child(icon("ollama", side * 0.76, white())).into_any_element()
+    div().size(px(side)).flex().items_center().justify_center().child(icon(agent, side * 0.76, white())).into_any_element()
 }
 
 /// O da sidebar: cinza, a não ser no que está em uso.
@@ -398,7 +415,7 @@ fn logo(agent: &str, box_: f32, gray: bool, d: &Ds) -> AnyElement {
     };
     let inner = match image {
         Some(src) => img(src).size(px(22. * k)).grayscale(gray).when(gray, |s| s.opacity(0.8)).into_any_element(),
-        None if agent == "ollama" => icon("ollama", 22. * k, if gray { d.text_secondary } else { d.text_strong }).into_any_element(),
+        None if ["ollama", "opencode"].contains(&agent) => icon(agent, 22. * k, if gray { d.text_secondary } else { d.text_strong }).into_any_element(),
         None => icon("terminal", 22. * k, d.icon_default).into_any_element(),
     };
     div()
@@ -476,6 +493,22 @@ pub fn button(
 /// Altura de uma lista de opções antes de rolar.
 pub const LIST_TALL: f32 = 236.;
 
+/// Etiqueta curta ao lado de um nome: tonal, no laranja da marca, em pílula e sem contorno.
+pub fn chip(text: &'static str) -> Div {
+    let color: Hsla = rgb(0xff6a13).into();
+    div()
+        .flex_none()
+        .h(px(20.))
+        .px(px(8.))
+        .rounded_full()
+        .bg(color.opacity(0.14))
+        .text_size(px(11.))
+        .line_height(px(20.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(text)
+}
+
 /// `.ds-icon-btn`: quadrado de 32px (ou 24px pequeno), fundo só no hover.
 pub fn icon_button(id: impl Into<ElementId>, name: &str, small: bool, d: &Ds) -> Stateful<Div> {
     icon_button_tone(id, name, small, false, d)
@@ -526,6 +559,25 @@ pub fn icon_button_tone(
         .child(icon(name, glyph, color))
 }
 
+/// O botão redondo que leva ao fim da conversa; o ponto azul avisa de texto novo.
+pub fn to_end_button(id: impl Into<ElementId>, news: bool, d: &Ds) -> Stateful<Div> {
+    let hover = d.surface_muted;
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(32.))
+        .rounded_full()
+        .bg(d.surface_raised)
+        .shadow(d.shadow_menu())
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(icon("arrow", 16., d.icon_active).with_transformation(Transformation::rotate(radians(std::f32::consts::FRAC_PI_2))))
+        .when(news, |s| s.child(div().absolute().top(px(1.)).right(px(1.)).size(px(8.)).rounded_full().bg(rgb(0x1a80ff))))
+}
+
 /// `.ds-send`: botão preto quadrado do composer.
 pub fn send_button(id: impl Into<ElementId>, name: &str, enabled: bool, d: &Ds) -> Stateful<Div> {
     let b = div()
@@ -551,6 +603,10 @@ pub fn send_button(id: impl Into<ElementId>, name: &str, enabled: bool, d: &Ds) 
 /// Curva do protótipo para o seletor (`--slide`: 260ms cubic-bezier(0.2, 0, 0, 1)).
 pub fn slide() -> Animation {
     Animation::new(std::time::Duration::from_millis(260)).with_easing(ease_out_quint())
+}
+/// O giro de quem está trabalhando (`.ds-spin`: uma volta a cada 0,8 s, sem parar). A 30 quadros por segundo, para não pesar.
+pub fn spin() -> Animation {
+    Animation::new(std::time::Duration::from_millis(800)).repeat().with_max_fps(30.)
 }
 /// Troca de conteúdo (`--fade`: 130ms ease-out).
 pub fn fade() -> Animation {
@@ -658,7 +714,7 @@ pub fn greeting(at: f64) -> &'static str {
 }
 
 /// Dia civil (ano, mês, dia) a partir de dias desde 1970-01-01.
-fn civil(days: i64) -> (i64, u32, u32) {
+pub fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -796,6 +852,12 @@ impl Glide {
         self.last.set(None);
     }
 
+    /// O conteúdo acima mudou de altura: anda junto, sem deslizar.
+    pub fn shift(&self, by: f32) {
+        self.at.set(self.at.get() + by);
+        self.to.set(self.to.get() + by);
+    }
+
     /// Um quadro da rolagem: leva `scroll` até o destino.
     pub fn follow(&self, scroll: &ScrollHandle, fx: &Fx) {
         let max = f32::from(scroll.max_offset().y).abs();
@@ -892,6 +954,14 @@ pub enum Side {
     Top,
     Bottom,
     Right,
+}
+
+/// O começo de um texto, até `n` letras. Para nomes que a pessoa digita, dentro de frases e de dicas.
+pub fn cut(text: &str, n: usize) -> String {
+    if text.chars().count() <= n {
+        return text.into();
+    }
+    format!("{}…", text.chars().take(n - 1).collect::<String>().trim_end())
 }
 
 /// `Tooltip` do design system: balão centralizado no elemento, com a setinha.

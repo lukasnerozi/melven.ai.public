@@ -20,16 +20,10 @@ impl MelvenApp {
     /// Os bichinhos dos projetos em `here`, os acordados antes, e quantos ficaram de fora. Está acordado quem
     /// trabalha ou espera uma resposta. Uma conversa sem sala traz o bichinho do agente dela, se
     /// estiver acordada ou se não houver sala nenhuma.
-    pub fn guests(&self, here: impl Fn(&str) -> bool) -> (Vec<Guest>, usize) {
+    pub(crate) fn guests_from<'a>(&self, chats: impl Iterator<Item = &'a crate::store::Chat>, pets: impl Iterator<Item = &'a Pet>) -> (Vec<Guest>, usize) {
         let awake = |id: &str| self.running.contains_key(id);
-        let chats: Vec<(&str, &str, bool)> = self
-            .store
-            .chats
-            .iter()
-            .filter(|c| !c.items.is_empty() && here(&c.cwd))
-            .map(|c| (c.id.as_str(), c.agent.as_str(), awake(&c.id)))
-            .collect();
-        let pets = self.room.all().filter(|(den, _)| here(&den.project)).flat_map(|(_, pets)| pets.iter().cloned());
+        let chats: Vec<_> = chats.map(|c| (c.id.as_str(), c.agent.as_str(), awake(&c.id))).collect();
+        let pets = pets.cloned();
         gather(pets.map(|p| (awake(&p.chat), p)).collect(), &chats)
     }
 

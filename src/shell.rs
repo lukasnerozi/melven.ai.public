@@ -533,7 +533,7 @@ fn bytes(stroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
 }
 
 /// Texto colado. Marcado, o shell não roda cada linha; o que fecharia a marca antes da hora sai.
-fn pasted(text: &str, marked: bool) -> Vec<u8> {
+pub fn pasted(text: &str, marked: bool) -> Vec<u8> {
     if marked {
         format!("\x1b[200~{}\x1b[201~", text.replace(['\x1b', '\x03'], "")).into_bytes()
     } else {

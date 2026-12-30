@@ -915,7 +915,7 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(a.join("[x]*.txt")).unwrap(), "antes\n");
         assert_eq!(fs::read_to_string(a.join("sai.txt")).unwrap(), "sai\n");
-        let left: Vec<_> = load(&a, None).0.unwrap().changes.into_iter().map(|c| c.path).collect();
+        let left: Vec<_> = load(&a, None).0.unwrap().changes.iter().map(|c| c.path.clone()).collect();
         assert_eq!(left, ["um.txt"]);
     }
 

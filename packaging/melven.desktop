@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Melven
-Comment=Chat with Claude, Codex, Antigravity and Ollama
+Comment=Chat with Claude, Codex, Antigravity, Ollama and OpenCode
 Exec=melven
 Icon=melven
 Terminal=false

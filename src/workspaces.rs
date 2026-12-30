@@ -80,25 +80,24 @@ struct Card<'a> {
 }
 
 fn cards(store: &Store) -> Vec<Card<'_>> {
-    let mut cards = Vec::new();
-    for workspace in &store.workspaces {
-        let mut card = Card {
-            workspace,
-            projects: store.projects_in(&workspace.id).len(),
-            chats: 0,
-            last: workspace.added,
-        };
-        for c in store
-            .chats
-            .iter()
-            .filter(|c| !c.items.is_empty() && store.project(&c.cwd).is_some_and(|p| p.workspace == workspace.id))
-        {
-            if card.chats == 0 || c.updated > card.last {
-                card.last = c.updated;
-            }
-            card.chats += 1;
+    let mut cards: Vec<_> = store.workspaces.iter().map(|workspace| Card {
+        workspace, projects: 0, chats: 0, last: workspace.added,
+    }).collect();
+    let ids: std::collections::HashMap<_, _> = cards.iter().enumerate().map(|(i, c)| (c.workspace.id.as_str(), i)).collect();
+    let mut paths = std::collections::HashMap::new();
+    for project in &store.projects {
+        if let Some(&i) = ids.get(project.workspace.as_str()) {
+            cards[i].projects += 1;
+            paths.entry(project.path.as_str()).or_insert(i);
         }
-        cards.push(card);
+    }
+    for c in store.chats.iter().filter(|c| !c.empty()) {
+        let Some(&i) = paths.get(c.cwd.as_str()) else { continue };
+        let card = &mut cards[i];
+        if card.chats == 0 || c.updated > card.last {
+            card.last = c.updated;
+        }
+        card.chats += 1;
     }
     cards.sort_by(|a, b| b.last.total_cmp(&a.last));
     cards
@@ -127,6 +126,7 @@ impl MelvenApp {
     /// O que foi usado por último, de todos os workspaces.
     pub fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_room(cx);
+        self.overview.shown = false;
         self.workspace = None;
         self.side.project = None;
         let search = self.home.search.take();
@@ -181,6 +181,7 @@ impl MelvenApp {
         self.clear_search(window, cx);
         self.home.kbd = false;
         self.home.over = None;
+        self.overview.shown = false;
         self.workspace = Some(id.into());
         self.side.set_last(id);
         self.side.project = None;
@@ -205,7 +206,7 @@ impl MelvenApp {
     }
 
     fn busy(&self, paths: &[String]) -> bool {
-        self.running.keys().any(|id| self.store.get(id).is_some_and(|c| paths.contains(&c.cwd)))
+        self.running.keys().any(|id| self.store.head(id).is_some_and(|c| paths.contains(&c.cwd)))
     }
 
     pub fn request_remove(&mut self, gone: Gone, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,11 +235,12 @@ impl MelvenApp {
             return cx.notify();
         }
         for id in &lost {
-            self.close_term(id);
+            self.close_term(id, cx);
             self.side.unread.remove(id);
         }
         self.drafts.retain(|id, _| !lost.contains(id));
         self.attached.retain(|id, _| !lost.contains(id));
+        self.prune_thumbs();
         for path in &paths {
             self.files.drop_shell(std::path::Path::new(path));
         }
@@ -256,21 +258,21 @@ impl MelvenApp {
                 None => self.show_projects(window, cx),
             },
         }
-        self.toast(crate::toast::Kind::Success, format!("“{}” deleted", name.unwrap_or_default()), None, cx);
+        self.toast(crate::toast::Kind::Success, format!("“{}” deleted", ds::cut(&name.unwrap_or_default(), 40)), None, cx);
     }
 
     fn confirm_text(&self, gone: &Gone) -> (&'static str, String) {
         let paths = self.going(gone);
-        let chats = self.store.chats.iter().filter(|c| paths.contains(&c.cwd) && !c.items.is_empty()).count();
+        let chats = self.store.chats.iter().filter(|c| paths.contains(&c.cwd) && !c.empty()).count();
         let its = |n: usize, what: &str| if n == 1 { format!("its {what}") } else { format!("its {}", count(n, what)) };
         match gone {
             Gone::Project(path) => {
-                let name = self.store.project(path).map_or("", |p| &p.name);
+                let name = self.store.project(path).map_or(String::new(), |p| ds::cut(&p.name, 40));
                 let with = if chats == 0 { String::new() } else { format!(" and {}", its(chats, "chat")) };
                 ("Delete project?", format!("This removes “{name}”{with} from Melven. The folder stays on your computer."))
             }
             Gone::Workspace(id) => {
-                let name = self.store.workspace(id).map_or("", |w| &w.name);
+                let name = self.store.workspace(id).map_or(String::new(), |w| ds::cut(&w.name, 40));
                 let with = match (paths.len(), chats) {
                     (0, _) => String::new(),
                     (n, 0) => format!(" and {}", its(n, "project")),
@@ -434,11 +436,14 @@ impl MelvenApp {
             cx.stop_propagation();
             return;
         }
+        if self.overview_key(key, mods, window, cx) {
+            return;
+        }
         if let Some(id) = &self.current {
             let picking = self
                 .store
                 .get(id)
-                .is_some_and(|c| c.items.is_empty() && !c.picked);
+                .is_some_and(|c| c.empty() && !c.picked);
             if key == "escape" && self.running.contains_key(id) {
                 self.stop(cx);
                 cx.stop_propagation();
@@ -507,7 +512,7 @@ impl MelvenApp {
 
     /// Vai até uma conversa, de onde quer que se esteja; com a sala dela à vista, continua na sala.
     pub fn open_recent(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.store.get(id).map(|c| c.cwd.clone()) else { return };
+        let Some(path) = self.store.head(id).map(|c| c.cwd.clone()) else { return };
         if self.can_open(&path, cx) {
             self.toasts.retry();
             self.switch_chat(Some(id.into()), window, cx);
@@ -515,14 +520,32 @@ impl MelvenApp {
     }
 }
 
-fn empty_state(cx: &mut Context<MelvenApp>) -> impl IntoElement {
+/// A primeira tela de quem abre o app sem nada ainda: os agentes deste computador e o primeiro passo.
+fn welcome(app: &MelvenApp, cx: &mut Context<MelvenApp>) -> impl IntoElement {
     let d = ds(cx);
-    let text = "Create one to group your projects and start chatting with your agents.";
-    crate::empty::empty(crate::empty::Art::Workspaces, "No workspaces yet", text, true, &d).size_full().child(
-        div().flex_none().mt(px(24.)).child(
-            button("empty-new", "Workspace", Some("plus"), Variant::Primary, &d)
-                .on_click(cx.listener(|this, _, window, cx| this.new_workspace(window, cx))),
-        ),
+    let agents = app.render_welcome_agents(cx);
+    let line = |size: f32, height: f32, color, text: &'static str| {
+        div().flex_none().text_center().text_size(px(size)).line_height(px(height)).text_color(color).child(text)
+    };
+    div().id("welcome").size_full().overflow_y_scroll().child(
+        div()
+            .v_flex()
+            .min_h_full()
+            .items_center()
+            .justify_center()
+            .px(px(24.))
+            .py(px(32.))
+            .child(crate::empty::drawing(crate::empty::Art::Workspaces, 200., &d).mb(px(20.)))
+            .child(line(24., 32., d.text_strong, "Welcome to Melven"))
+            .child(line(14., 20., d.text_secondary, "Your AI agents, side by side, in one place.").mt(px(4.)))
+            .child(div().w_full().max_w(px(440.)).mt(px(28.)).child(agents))
+            .child(
+                div().flex_none().mt(px(28.)).child(
+                    button("empty-new", "Create your first workspace", Some("plus"), Variant::Primary, &d)
+                        .on_click(cx.listener(|this, _, window, cx| this.new_workspace(window, cx))),
+                ),
+            )
+            .child(line(12., 16., d.text_secondary, "A workspace groups your projects. You choose the folders next.").mt(px(10.))),
     )
 }
 

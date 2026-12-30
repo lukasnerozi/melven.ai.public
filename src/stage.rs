@@ -14,13 +14,17 @@ use std::time::{Duration, Instant};
 
 const N: usize = AGENTS.len();
 /// Na ordem de `AGENTS`.
-const COLORS: [&str; N] = ["e2714a", "2f8cff", "6f6bff", "c9ccd2"];
+const COLORS: [&str; N] = ["e2714a", "2f8cff", "6f6bff", "c9ccd2", "35b88a"];
 /// A cena vai do título até o botão.
 const HIGH: f32 = 470.;
 /// Onde os orbes pousam.
 const FEET: f32 = 296.;
 /// Meia largura de um orbe, parado e com o mouse em cima.
 const SIZE: (f32, f32) = (64., 75.);
+/// A força da luz de trás: com o mouse fora, no escolhido e nos outros quatro.
+const LIGHT: (f32, f32, f32) = (0.32, 0.55, 0.25);
+/// O raio dela, em orbes parados.
+const SPREAD: f32 = 2.55;
 /// Entre um e outro, quando há lugar.
 const STEP: f32 = 176.;
 /// Sem ser desenhada por este tempo, a cena para.
@@ -33,6 +37,8 @@ type Frame = (Arc<RenderImage>, f32, [(f32, f32); N]);
 #[derive(Default)]
 pub struct Stage {
     over: Option<usize>,
+    /// quais estão instalados, na ordem de `AGENTS`; só eles aparecem
+    here: Cell<Option<[bool; N]>>,
     /// quanto cada um está aceso, de 0 a 1
     lit: [f32; N],
     /// a última vez em que a tela apareceu
@@ -44,12 +50,73 @@ pub struct Stage {
     made: Option<LookKey>,
     /// a cena, a largura dela e o meio de cada orbe
     frame: Option<Frame>,
+    layer: std::cell::OnceCell<Entity<OrbLayer>>,
 }
 
-/// (distância entre eles, meio do primeiro)
-fn seats(wide: f32) -> (f32, f32) {
-    let step = STEP.min((wide - 16.) / N as f32).max(1.);
-    (step, wide / 2. - step * (N as f32 - 1.) / 2.)
+impl Stage {
+    fn here(&self) -> [bool; N] {
+        self.here.get().unwrap_or_else(|| {
+            let now = AGENTS.map(crate::settings::installed);
+            self.here.set(Some(now));
+            now
+        })
+    }
+
+    /// Procura de novo os instalados: a pessoa pode ter instalado ou tirado um com o app aberto.
+    pub fn look_again(&mut self) {
+        self.here.set(None);
+        self.over = None;
+    }
+}
+
+struct OrbLayer(WeakEntity<MelvenApp>, bool);
+
+impl Render for OrbLayer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.1 = true;
+        let mut stage = div().relative().size_full();
+        let Some(entity) = self.0.upgrade() else { return stage };
+        let app = entity.read(cx);
+        app.stage.seen.set(Some(Instant::now()));
+        let wide = app.stage.wide.get();
+        let here = app.stage.here();
+        let (step, _) = seats(wide, count(&here));
+        if let Some((image, w, mids)) = &app.stage.frame {
+            // presa ao centro: enquanto um painel desliza, a cena é a de um quadro atrás
+            let shift = (wide - w) / 2.;
+            stage = stage.child(img(ImageSource::Render(image.clone())).absolute().top_0().left(px(shift)).w(px(*w)).h(px(HIGH)).object_fit(ObjectFit::Fill));
+            for (i, (x, y)) in mids.iter().enumerate().filter(|(i, _)| here[*i]) {
+                let side = (38. + 7. * app.stage.lit[i]) * (step / STEP).clamp(0.6, 1.);
+                let logo = agent_logo_orb(AGENTS[i], side);
+                stage = stage.child(div().absolute().left(px(shift + x - side / 2.)).top(px(y - side / 2.)).opacity(app.enter(i + 1)).child(logo));
+            }
+        }
+        stage
+    }
+}
+
+fn count(here: &[bool; N]) -> usize {
+    here.iter().filter(|h| **h).count()
+}
+
+/// O lugar do agente `i` na fila dos que aparecem.
+fn seat(here: &[bool; N], i: usize) -> f32 {
+    here[..i].iter().filter(|h| **h).count() as f32
+}
+
+/// (distância entre eles, meio do primeiro), para `n` agentes
+fn seats(wide: f32, n: usize) -> (f32, f32) {
+    let n = n.max(1) as f32;
+    let step = STEP.min((wide - 16.) / n).max(1.);
+    (step, wide / 2. - step * (n - 1.) / 2.)
+}
+
+/// O destaque vem do orbe: a luz de trás só acompanha, e a dos outros recua. `any` é quanto há
+/// de algum aceso.
+fn strength(lit: f32, any: f32) -> f32 {
+    let (rest, over, others) = LIGHT;
+    let quiet = rest + (others - rest) * any;
+    quiet + (over - quiet) * lit
 }
 
 struct Scene {
@@ -58,6 +125,7 @@ struct Scene {
     back: [u8; 3],
     /// (pose na tela, quanto está aceso, quanto já entrou)
     all: [(Pose, f32, f32); N],
+    here: [bool; N],
     looks: Looks,
 }
 
@@ -65,13 +133,15 @@ impl Scene {
     fn draw(self) -> Arc<RenderImage> {
         let k = self.k;
         let mut c = Canvas::new((self.wide * k).round() as u32, (HIGH * k).round() as u32, Some(self.back));
+        // a soma não oscila quando o mouse passa de um para o outro
+        let any = self.all.iter().map(|a| a.1).sum::<f32>().min(1.);
         let light = |i: usize| {
             let (p, lit, shown) = &self.all[i];
-            let r = SIZE.0 * (2.9 + 0.7 * lit) * (1. + 0.04 * (p.t * 0.9 + i as f32 * 1.7).sin());
-            Light { x: p.x * k, y: (p.y - p.z * 1.1) * k, r: r * k, hex: COLORS[i], strength: (0.42 + 0.68 * lit) * shown }
+            let r = SIZE.0 * SPREAD * (1. + 0.04 * (p.t * 0.9 + i as f32 * 1.7).sin());
+            Light { x: p.x * k, y: (p.y - p.z * 1.1) * k, r: r * k, hex: COLORS[i], strength: strength(*lit, any) * shown }
         };
         // o aceso por último: a cor dele fica por cima das vizinhas
-        let mut order: Vec<usize> = (0..N).collect();
+        let mut order: Vec<usize> = (0..N).filter(|i| self.here[*i]).collect();
         order.sort_by(|a, b| self.all[*a].1.total_cmp(&self.all[*b].1));
         c.lights(&order.iter().map(|i| light(*i)).collect::<Vec<_>>());
         c.dots((self.wide / 2. * k, (FEET - 60.) * k), (self.wide * 0.52 * k, 230. * k, 200. * k), &[], k);
@@ -121,18 +191,30 @@ impl MelvenApp {
         cx.spawn_in(window, async move |this, cx| {
             let born = Instant::now();
             let mut before = born;
+            let mut quality = crate::frames::Quality::default();
+            let mut native = 1.;
+            let mut refresh = true;
             loop {
                 let begun = Instant::now();
                 let dt = (begun - before).as_secs_f32().min(0.05);
                 before = begun;
                 let next = this.update_in(cx, |me, window, cx| {
+                    if !me.scene_visible(window) {
+                        return Some((None, Duration::from_millis(150)));
+                    }
                     if !shown(&me.stage) {
                         return None;
                     }
-                    let k = window.scale_factor();
+                    // Sem foco, aguarda o compositor. Em primeiro plano prepara o próximo em paralelo.
+                    if !window.is_window_active() && me.stage.layer.get().is_some_and(|layer| !layer.read(cx).1) {
+                        return Some((None, Duration::from_millis(50)));
+                    }
+                    native = window.scale_factor();
+                    let k = quality.scale(native);
                     me.make_stage(k, cx);
                     let wide = me.stage.wide.get();
-                    let (step, x0) = seats(wide);
+                    let here = me.stage.here();
+                    let (step, x0) = seats(wide, count(&here));
                     let fit = (step / STEP).min(1.);
                     let mut busy = false;
                     let all = std::array::from_fn(|i| {
@@ -144,15 +226,17 @@ impl MelvenApp {
                         let t = (begun - born).as_secs_f32();
                         let glow = orbs::Glow { heart: 0.1 + 0.36 * *lit, beat: 0.5 + 0.2 * (t * 2.2).sin(), ..Default::default() };
                         let z = (SIZE.0 + (SIZE.1 - SIZE.0) * *lit) / orbs::RADIUS * fit;
-                        let p = Pose { x: x0 + step * i as f32, y: FEET + 16. * (1. - shown), z, t: t + i as f32 * 1.3, dim: 1. - shown, glow, ..Default::default() };
+                        let p = Pose { x: x0 + step * seat(&here, i), y: FEET + 16. * (1. - shown), z, t: t + i as f32 * 1.3, dim: 1. - shown, glow, ..Default::default() };
                         (p, *lit, shown)
                     });
-                    let scene = Scene { wide, k, back: back_color(&ds(cx)), all, looks: me.stage.looks.clone() };
-                    let fps = if busy { 60. } else if window.is_window_active() { 30. } else { 15. };
-                    Some((scene, Duration::from_secs_f32(1. / fps)))
+                    if busy || refresh { cx.notify(); }
+                    refresh = busy;
+                    let scene = Scene { wide, k, back: back_color(&ds(cx)), all, here, looks: me.stage.looks.clone() };
+                    let fps = if !window.is_window_active() { 15. } else if busy { 60. } else { 30. };
+                    Some((Some(scene), Duration::from_secs_f32(1. / fps)))
                 });
                 let Ok(Some((scene, wait))) = next else { break };
-                if scene.wide > 60. {
+                if let Some(scene) = scene.filter(|s| s.wide > 60.) {
                     let wide = scene.wide;
                     let k = scene.k;
                     let mids = std::array::from_fn(|i| {
@@ -160,12 +244,15 @@ impl MelvenApp {
                         (p.x, p.y - orbs::middle(&Pose { x: p.x * k, ..*p }))
                     });
                     let image = cx.background_executor().spawn(async move { scene.draw() }).await;
+                    quality.sample(native, begun.elapsed(), wait);
                     let ok = this.update_in(cx, |me, window, cx| {
                         // cada quadro ocupa a placa de vídeo até ser solto
                         if let Some((old, ..)) = me.stage.frame.replace((image, wide, mids)) {
                             cx.drop_image(old, Some(window));
                         }
-                        cx.notify();
+                        if let Some(layer) = me.stage.layer.get() {
+                            layer.update(cx, |layer, cx| { layer.1 = false; cx.notify(); });
+                        }
                     });
                     if ok.is_err() {
                         break;
@@ -187,7 +274,8 @@ impl MelvenApp {
         let d = ds(cx);
         self.stage.seen.set(Some(Instant::now()));
         let wide = self.stage.wide.get();
-        let (step, x0) = seats(wide);
+        let here = self.stage.here();
+        let (step, x0) = seats(wide, count(&here));
         let (cell, me) = (self.stage.wide.clone(), cx.entity_id());
         let measure = canvas(
             move |bounds, window, _| {
@@ -208,20 +296,13 @@ impl MelvenApp {
             .text_size(px(24.))
             .line_height(px(32.))
             .text_color(d.text_strong)
-            .child("Who do you want to work with?");
+            .child(if count(&here) == 0 { "Install an agent to get started" } else { "Who do you want to work with?" });
         let mut stage = div().relative().flex_none().w(px(wide)).h(px(HIGH));
-        if let Some((image, w, mids)) = &self.stage.frame {
-            // presa ao centro: enquanto um painel desliza, a cena é a de um quadro atrás
-            let shift = (wide - w) / 2.;
-            stage = stage.child(img(ImageSource::Render(image.clone())).absolute().top_0().left(px(shift)).w(px(*w)).h(px(HIGH)).object_fit(ObjectFit::Fill));
-            for (i, (x, y)) in mids.iter().enumerate() {
-                let side = (38. + 7. * self.stage.lit[i]) * (step / STEP).clamp(0.6, 1.);
-                let logo = agent_logo_orb(AGENTS[i], side);
-                stage = stage.child(div().absolute().left(px(shift + x - side / 2.)).top(px(y - side / 2.)).opacity(self.enter(i + 1)).child(logo));
-            }
-        }
+        let app = cx.weak_entity();
+        let layer = self.stage.layer.get_or_init(|| cx.new(|_| OrbLayer(app, true))).clone();
+        stage = stage.child(AnyView::from(layer).cached(StyleRefinement::default().absolute().size_full()));
         stage = stage.child(title);
-        for (i, agent) in AGENTS.into_iter().enumerate() {
+        for (i, agent) in AGENTS.into_iter().enumerate().filter(|(i, _)| here[*i]) {
             let t = self.enter(i + 1);
             let lit = self.stage.lit[i];
             let label = div()
@@ -249,7 +330,7 @@ impl MelvenApp {
                     .absolute()
                     // do alto do orbe até o nome
                     .top(px(150.))
-                    .left(px(x0 + step * (i as f32 - 0.5)))
+                    .left(px(x0 + step * (seat(&here, i) - 0.5)))
                     .w(px(step))
                     .h(px(FEET + 58. - 150.))
                     .cursor_pointer()
@@ -268,7 +349,7 @@ impl MelvenApp {
         let configure = button("configure", "Configure agents", Some("sliders"), Variant::Ghost, &d)
             .opacity(self.enter(N + 1))
             .on_click(cx.listener(|this, _, _, cx| this.open_settings(1, cx)));
-        let stage = stage.child(div().absolute().top(px(FEET + 92.)).left_0().right_0().flex().justify_center().child(configure));
+        let stage = stage.child(div().absolute().top(px(if count(&here) == 0 { 92. } else { FEET + 92. })).left_0().right_0().flex().justify_center().child(configure));
         div()
             .relative()
             .v_flex()
@@ -288,15 +369,32 @@ impl MelvenApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{AGENTS, COLORS, STEP, seats};
+    use super::{COLORS, LIGHT, N, STEP, count, seat, seats, strength};
 
     #[test]
     fn every_agent_has_a_place() {
         assert!(COLORS.iter().all(|c| u32::from_str_radix(c, 16).is_ok()));
         for wide in [280., 455., 1000., 2000.] {
-            let (step, x0) = seats(wide);
-            assert!(step <= STEP && x0 - step / 2. >= 7.9, "{wide}");
-            assert!((x0 + step * (AGENTS.len() as f32 - 1.) / 2. - wide / 2.).abs() < 0.01);
+            for n in 0..=N {
+                let (step, x0) = seats(wide, n);
+                assert!(step <= STEP && x0 - step / 2. >= 7.9, "{wide} {n}");
+                assert!((x0 + step * (n.max(1) as f32 - 1.) / 2. - wide / 2.).abs() < 0.01);
+            }
         }
+    }
+
+    #[test]
+    fn the_missing_ones_leave_no_gap() {
+        let here = [true, false, true, true, false];
+        assert_eq!(count(&here), 3);
+        assert_eq!([0, 2, 3].map(|i| seat(&here, i)), [0., 1., 2.]);
+    }
+
+    #[test]
+    fn the_light_follows_the_chosen_one() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(near(strength(0., 0.), LIGHT.0));
+        assert!(near(strength(1., 1.), LIGHT.1));
+        assert!(near(strength(0., 1.), LIGHT.2));
     }
 }

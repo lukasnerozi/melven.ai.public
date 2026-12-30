@@ -4,12 +4,15 @@ use crate::{Popup, MelvenApp, menu_item, store};
 use gpui_kit::component::StyledExt;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::collections::HashMap;
+use crate::cache::{Cache, Stamp, stamp};
+use std::time::{Instant, Duration};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
 /// O texto de uma mensagem que só tem imagem.
 pub const ONLY: &str = "[image]";
+/// Os anexos do pedido de um cartão do Overview, que não é um chat.
+pub const CARD: &str = "overview-card";
 /// Maior arquivo de texto que cabe numa mensagem para um modelo local.
 const TEXT_MAX: u64 = 200_000;
 
@@ -37,11 +40,20 @@ fn picture_paths(text: &str) -> Vec<PathBuf> {
     paths.collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
-/// Apaga as cópias de chats que não existem mais. As de menos de um dia podem ser de outra janela.
-pub fn sweep(chats: &[store::Chat]) {
+/// Apaga as cópias de chats que não existem mais e as que nenhum cartão mostra (`used` são as que mostram).
+/// As de menos de um dia podem ser de outra janela.
+pub fn sweep(chats: std::collections::HashSet<std::ffi::OsString>, used: std::collections::HashSet<PathBuf>) {
+    let old = |e: &std::fs::DirEntry| e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 86_400));
+    for entry in std::fs::read_dir(dir(CARD)).into_iter().flatten().flatten() {
+        if old(&entry) && !used.contains(&entry.path()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     for entry in std::fs::read_dir(root()).into_iter().flatten().flatten() {
-        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 86_400));
-        if old && !chats.iter().any(|c| entry.file_name() == c.id.as_str()) {
+        if entry.file_name() == CARD || chats.contains(&entry.file_name()) {
+            continue;
+        }
+        if old(&entry) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -103,31 +115,87 @@ pub fn read_text(path: &Path) -> Option<String> {
 }
 
 type Thumb = Option<Arc<Image>>;
-/// caminho -> miniatura (`None` = carregando ou ilegível)
-static THUMBS: LazyLock<Mutex<HashMap<PathBuf, Thumb>>> = LazyLock::new(Default::default);
+const BUDGET: usize = 32 * 1024 * 1024;
+static DECODERS: smol::lock::Semaphore = smol::lock::Semaphore::new(2);
+
+struct Preview {
+    image: Thumb,
+    stamp: Option<Stamp>,
+    side: u32,
+    checked: Instant,
+    loading: bool,
+}
+
+pub(crate) struct Thumbs(std::cell::RefCell<Cache<Preview>>);
+
+impl Default for Thumbs {
+    fn default() -> Self { Self(std::cell::RefCell::new(Cache::new(BUDGET))) }
+}
 
 impl MelvenApp {
-    fn thumb(&self, path: &Path, cx: &mut Context<Self>) -> Thumb {
-        let mut all = THUMBS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = all.get(path) {
-            return t.clone();
-        }
-        all.insert(path.into(), None);
+    pub(crate) fn prune_thumbs(&mut self) {
+        let active: std::collections::HashSet<_> = self.attached.values().flatten().map(PathBuf::as_path).collect();
+        self.thumbs.0.get_mut().retain(|path| active.contains(path));
+    }
+
+    fn thumb(&self, path: &Path, side: u32, cx: &mut Context<Self>) -> Thumb {
+        let mut all = self.thumbs.0.borrow_mut();
+        let (previous, old) = if let Some(t) = all.get(path) {
+            if t.loading || (t.side == side && t.checked.elapsed() < Duration::from_secs(2)) {
+                return t.image.clone();
+            }
+            t.loading = true;
+            (t.image.clone(), (t.side == side).then_some(t.stamp))
+        } else {
+            all.put(path.into(), Preview {
+                image: None, stamp: None, side, checked: Instant::now(), loading: true,
+            }, 0);
+            (None, None)
+        };
         let path = path.to_path_buf();
         cx.spawn(async move |this, cx| {
+            let _permit = DECODERS.acquire().await;
+            if !this.update(cx, |me, _| me.thumbs.0.get_mut().get(&path).is_some()).unwrap_or(false) {
+                return;
+            }
             let file = path.clone();
-            let png = smol::unblock(move || crate::picture::thumbnail(&file)).await;
-            let thumb = png.ok().map(|b| Arc::new(Image::from_bytes(ImageFormat::Png, b)));
-            THUMBS.lock().unwrap_or_else(|e| e.into_inner()).insert(path, thumb);
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-        None
+            let (current, png) = smol::unblock(move || {
+                let current = stamp(&file);
+                let png = (Some(current) != old).then(|| crate::picture::thumbnail_at(&file, side).ok());
+                (current, png)
+            }).await;
+            let _ = this.update(cx, |me, cx| {
+                let cache = me.thumbs.0.get_mut();
+                let Some(slot) = cache.get(&path) else { return };
+                slot.loading = false;
+                slot.checked = Instant::now();
+                if let Some(png) = png {
+                    let bytes = png.as_ref().map_or(0, |b| b.len() + 4 * (side as usize).pow(2));
+                    let image = png.map(|b| Arc::new(Image::from_bytes(ImageFormat::Png, b)));
+                    cache.put(path, Preview { image, stamp: current, side, checked: Instant::now(), loading: false }, bytes);
+                    cx.notify();
+                }
+            });
+        }).detach();
+        previous
+    }
+
+    /// De quem são os anexos agora: do cartão, no Overview, ou do chat aberto.
+    fn attach_spot(&self) -> Option<String> {
+        if self.asking_card() { Some(CARD.into()) } else { self.current.clone() }
+    }
+
+    fn focus_attached(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking_card() {
+            self.focus_ask(window, cx);
+        } else {
+            self.input.update(cx, |s, cx| s.focus(window, cx));
+        }
     }
 
     /// Ctrl+V no campo: uma imagem ou arquivos copiados viram anexos. Texto segue o caminho normal.
     pub fn paste_attachment(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
-        let Some(id) = self.current.clone() else { return false };
+        let Some(id) = self.attach_spot() else { return false };
         let files: Vec<PathBuf> = item
             .entries
             .iter()
@@ -140,10 +208,12 @@ impl MelvenApp {
         }
         if let Some(text) = item.text().filter(|t| !t.trim().is_empty()) {
             // uma imagem copiada no gerenciador de arquivos chega como o caminho dela
-            let pictures = picture_paths(&text);
+            let card = id == CARD;
+            // no cartão, o caminho de qualquer arquivo: ali o agente não abriria
+            let pictures = if card { crate::overview::sheet::paths(&text) } else { picture_paths(&text) };
             let any = !pictures.is_empty();
             if any {
-                self.attach(id, pictures, true, cx);
+                self.attach(id, pictures, !card, cx);
             }
             return any;
         }
@@ -161,9 +231,9 @@ impl MelvenApp {
     /// Abre o seletor de arquivos do sistema.
     fn choose_attachments(&mut self, pictures: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.popup = Popup::None;
-        self.input.update(cx, |s, cx| s.focus(window, cx));
+        self.focus_attached(window, cx);
         cx.notify();
-        let Some(id) = self.current.clone() else { return };
+        let Some(id) = self.attach_spot() else { return };
         let ask = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -188,6 +258,7 @@ impl MelvenApp {
     /// Anexa ao chat: as imagens são copiadas, os outros arquivos ficam onde estão.
     fn attach(&mut self, id: String, paths: Vec<PathBuf>, pictures: bool, cx: &mut Context<Self>) {
         let local = self.store.get(&id).is_some_and(|c| c.agent == "ollama");
+        let card = id == CARD;
         let folder = dir(&id);
         cx.spawn(async move |this, cx| {
             let done = smol::unblock(move || {
@@ -196,6 +267,7 @@ impl MelvenApp {
                         std::fs::read(&p).map_err(|e| format!("Couldn't attach the image. {e}")).and_then(|b| keep(&folder, &b))
                     }
                     _ if !p.is_file() => Err("Only files can be attached, not folders.".into()),
+                    _ if card => crate::overview::sheet::gather(std::slice::from_ref(&p)).map(|_| p),
                     _ if local && read_text(&p).is_none() => {
                         Err("Local models only take images and text files up to 200 KB.".into())
                     }
@@ -206,7 +278,7 @@ impl MelvenApp {
             .await;
             let _ = this.update(cx, |this, cx| {
                 // o chat pode ter sido apagado enquanto isso
-                if this.store.get(&id).is_none() {
+                if !card && this.store.get(&id).is_none() {
                     return;
                 }
                 for one in done {
@@ -220,6 +292,9 @@ impl MelvenApp {
                         Err(e) => this.toasts.error(e),
                     }
                 }
+                if card {
+                    this.measure_given(cx);
+                }
                 cx.notify();
             });
         })
@@ -227,9 +302,9 @@ impl MelvenApp {
     }
 
     fn attach_dropped(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.current.clone().filter(|_| !paths.is_empty()) else { return };
+        let Some(id) = self.attach_spot().filter(|_| !paths.is_empty()) else { return };
         self.attach(id, paths, false, cx);
-        self.input.update(cx, |s, cx| s.focus(window, cx));
+        self.focus_attached(window, cx);
     }
 
     /// Faz de `area` um lugar onde se soltam arquivos, com o aviso por cima enquanto um passa nela.
@@ -276,15 +351,17 @@ impl MelvenApp {
 
     /// O ✕ da miniatura. A cópia sai; um arquivo da pessoa nunca é tocado.
     fn detach_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.current.clone() else { return };
+        let Some(id) = self.attach_spot() else { return };
         if let Some(all) = self.attached.get_mut(&id) {
             all.retain(|p| p != path);
         }
+        self.prune_thumbs();
         if path.starts_with(root()) {
             let _ = std::fs::remove_file(path);
         }
         self.fx.forget(&format!("attached-{}", path.display()));
-        self.input.update(cx, |s, cx| s.focus(window, cx));
+        self.focus_attached(window, cx);
+        self.measure_given(cx);
         cx.notify();
     }
 
@@ -293,11 +370,13 @@ impl MelvenApp {
         let all = self.attached.get(chat).filter(|a| !a.is_empty())?;
         let d = ds(cx);
         let mut row = div().h_flex().flex_wrap().gap(px(10.)).px(px(8.)).pt(px(2.)).pb(px(12.));
+        // Reserva o PNG e o RGBA de cada imagem, inclusive em colagens grandes.
+        let side = ((BUDGET / 10 / all.len()) as f64).sqrt().clamp(16., 192.) as u32;
         for (i, path) in all.iter().enumerate() {
             let t = self.fx.show(&format!("attached-{}", path.display()), true, 130).unwrap_or(1.);
             let (open, gone) = (path.clone(), path.clone());
             let body = if is_picture(path) {
-                let picture = self.thumb(path, cx);
+                let picture = (i < 2048).then(|| self.thumb(path, side, cx)).flatten();
                 div().size(px(56.)).flex().items_center().justify_center().map(|el| match picture {
                     Some(p) => el.child(img(p).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover)),
                     None => el.child(icon("image", 18., d.icon_default)),
@@ -383,7 +462,8 @@ impl MelvenApp {
                     item("attach-file", "file", "Attach file")
                         .on_click(cx.listener(|this, _, window, cx| this.choose_attachments(false, window, cx))),
                 );
-            wrap = wrap.child(deferred(list).with_priority(1));
+            // na janela do cartão, por cima dela
+            wrap = wrap.child(deferred(list).with_priority(if self.overview.making() { 3 } else { 1 }));
         }
         wrap
     }

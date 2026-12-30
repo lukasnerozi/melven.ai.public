@@ -115,7 +115,7 @@ impl Render for History {
             .update(cx, |app, cx| {
                 let before = app.fx.take_busy();
                 self.follow(&app.fx, app.snapping());
-                let items = app.store.get(&id).map(|chat| app.render_items(chat, true, cx)).unwrap_or_default();
+                let items = app.store.get(&id).map(|chat| app.render_items(chat, cx)).unwrap_or_default();
                 let moving = app.fx.take_busy();
                 if before || moving {
                     app.fx.keep_going();

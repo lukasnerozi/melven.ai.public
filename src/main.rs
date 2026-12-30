@@ -1,20 +1,30 @@
+mod ask;
 mod attach;
 mod backend;
+mod cache;
+mod calling;
 mod changes;
 mod chart;
+mod codex_limits;
 mod empty;
 mod files;
 mod floor;
+mod flow;
+mod frames;
 mod relay;
 mod help;
 mod history;
 mod filetype;
 mod live;
+mod ollama;
+mod opencode;
+mod overview;
 mod media;
 mod pets;
 mod pets_gen;
 mod picture;
 mod preview;
+mod pty;
 mod quota;
 mod reveal;
 mod room;
@@ -36,11 +46,14 @@ mod term;
 mod thread;
 mod toast;
 mod wave;
+mod update;
+mod whatsnew;
 mod wheel;
 mod workspaces;
 
 use backend::{Ev, Run};
 use ds::{Ds, WindowCorners, agent_logo, agent_name, ds, icon, icon_button, send_button};
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
@@ -52,7 +65,7 @@ use store::{Item, Store, Workspace};
 use workspaces::Home;
 
 /// Agentes na ordem do protótipo.
-pub const AGENTS: [&str; 4] = ["claude", "gemini", "codex", "ollama"];
+pub const AGENTS: [&str; 5] = ["claude", "gemini", "codex", "ollama", "opencode"];
 
 struct ChatRun {
     started: std::time::Instant,
@@ -89,6 +102,14 @@ pub enum Popup {
     RoomAdd,
     RoomNew,
     RoomBring,
+    /// o painel da ligação, com a sidebar recolhida
+    Calls,
+    /// a pergunta de quem liga com outra ligação em andamento
+    CallAsk,
+    /// o que mudou, depois de atualizar
+    WhatsNew,
+    /// há uma versão nova para baixar
+    Update,
     /// trazer outro projeto para a sidebar
     SideAdd,
     /// o menu de um projeto, sala ou conversa
@@ -108,9 +129,12 @@ pub struct MelvenApp {
     current: Option<String>,
     drafts: HashMap<String, SharedString>,
     /// imagens e arquivos esperando o envio, por chat
+    thumbs: attach::Thumbs,
     attached: HashMap<String, Vec<std::path::PathBuf>>,
     input: Entity<TextareaState>,
     running: HashMap<String, ChatRun>,
+    clock_pending: bool,
+    minimized: bool,
     scroll: ScrollHandle,
     /// rolagem suave do chat; o destino infinito quer dizer "acompanha o fim"
     glide: ds::Glide,
@@ -132,10 +156,18 @@ pub struct MelvenApp {
     room: room::Room,
     stage: stage::Stage,
     help: help::Help,
+    whatsnew: whatsnew::WhatsNew,
+    update: update::Update,
     popup: Popup,
     /// (agente, [(id, rótulo)]) do menu de modelos
     models: Option<(String, Vec<(String, String)>)>,
+    /// a lista de modelos ainda está chegando
+    models_loading: bool,
+    /// modelo local sendo baixado
+    pull: Option<ollama::Pull>,
+    /// o download do OpenCode
     settings: settings::Settings,
+    overview: overview::Overview,
     selects: select::Selects,
     /// mensagem copiada há pouco (mostra o check)
     copied: Option<usize>,
@@ -162,6 +194,7 @@ pub struct MelvenApp {
     /// quando cada ligação começou, e as ondas da que está à vista
     call_since: HashMap<String, std::time::Instant>,
     wave: Entity<wave::Wave>,
+    calling: calling::Calling,
     /// quem está com a palavra, e se a vez está sendo contada
     floor: floor::Floor,
     floor_on: bool,
@@ -182,6 +215,15 @@ pub struct MelvenApp {
     steps_tall: std::rc::Rc<std::cell::RefCell<HashMap<(String, usize), f32>>>,
     /// respostas novas do chat aberto, aparecendo aos poucos: (mensagem, parte)
     reveals: std::cell::RefCell<HashMap<(usize, usize), reveal::Reveal>>,
+    /// chegou texto no fim do chat aberto enquanto a pessoa lia mais acima
+    news: std::cell::Cell<bool>,
+    /// ligação pedida pelo botão, ainda sem resposta do agente: (chat, quando)
+    dialling: Option<(String, std::time::Instant)>,
+    /// quais mensagens do chat aberto são desenhadas, e o texto já preparado delas: (mensagem, parte)
+    flow: std::rc::Rc<std::cell::RefCell<flow::Flow>>,
+    /// desenhando escondido, só para medir
+    measuring: std::cell::Cell<bool>,
+    texts: std::cell::RefCell<std::collections::BTreeMap<(usize, usize), Entity<TextViewState>>>,
     /// uso da conta no Antigravity
     quota: quota::Quota,
     _subs: Vec<Subscription>,
@@ -212,8 +254,18 @@ impl MelvenApp {
                 cx.stop_propagation();
             }
         });
+        let errors = store.errors();
+        cx.spawn(async move |this, cx| {
+            while let Ok(message) = errors.recv().await {
+                if this.update(cx, |app, cx| {
+                    app.toasts.error(message);
+                    cx.notify();
+                }).is_err() { break; }
+            }
+        }).detach();
         let side = sidebar::Side::load();
         let workspace = workspaces::opening(&store, side.last());
+        let (overview, bad_cards) = overview::Overview::load(&store);
         let mut app = MelvenApp {
             home: Home::new(),
             store,
@@ -221,9 +273,12 @@ impl MelvenApp {
             toasts: Default::default(),
             current: None,
             drafts: HashMap::new(),
+            thumbs: Default::default(),
             attached: HashMap::new(),
             input,
             running: HashMap::new(),
+            clock_pending: false,
+            minimized: false,
             scroll: ScrollHandle::new(),
             glide: Default::default(),
             snap: Default::default(),
@@ -239,9 +294,14 @@ impl MelvenApp {
             room: room::Room::load(),
             stage: Default::default(),
             help: Default::default(),
+            whatsnew: Default::default(),
+            update: Default::default(),
             popup: Popup::None,
             models: None,
+            models_loading: false,
+            pull: None,
             settings: Default::default(),
+            overview,
             selects: Default::default(),
             copied: None,
             fx: Default::default(),
@@ -255,6 +315,7 @@ impl MelvenApp {
             voices: Default::default(),
             calls: HashMap::new(),
             call_since: HashMap::new(),
+            calling: calling::Calling::new(cx),
             wave: cx.new(|_| wave::Wave::new()),
             floor: Default::default(),
             floor_on: false,
@@ -267,31 +328,66 @@ impl MelvenApp {
             steps_open: Default::default(),
             steps_tall: Default::default(),
             reveals: Default::default(),
+            news: Default::default(),
+            dialling: None,
+            flow: Default::default(),
+            texts: Default::default(),
+            measuring: Default::default(),
             quota: Default::default(),
             _subs: vec![
                 sub,
                 keys,
                 // foi para outra janela com a tecla apertada: fecha o microfone
                 cx.observe_window_activation(window, |this, window, cx| {
-                    if !window.is_window_active() {
+                    if window.is_window_active() {
+                        this.minimized = false;
+                        this.stage.look_again();
+                        cx.notify();
+                    } else {
                         this.talk_stop(true, cx);
                         this.talk_stop(false, cx);
+                        cx.notify();
                     }
                 }),
             ],
         };
-        attach::sweep(&app.store.chats);
+        if let Some(e) = bad_cards {
+            app.toasts.error(e);
+        }
+        let chats = app.store.chats.iter().map(|c| std::ffi::OsString::from(&c.id)).collect();
+        let used = app.overview.pictures();
+        cx.background_spawn(async move { attach::sweep(chats, used) }).detach();
         app.room.prune(&app.store);
         app.focus.focus(window, cx);
         if let Some(path) = start {
             app.open_path(&path, window, cx);
         }
+        app.offer_news(cx);
+        app.watch_updates(cx);
         app
     }
 
+    fn minimize(&mut self, window: &Window) {
+        self.minimized = true;
+        window.minimize_window();
+    }
+
+    fn scene_visible(&self, window: &Window) -> bool {
+        window.is_visible() && (!self.minimized || window.is_window_active())
+    }
+
     fn switch_chat(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if id.as_deref().is_some_and(|key| self.store.head(key).is_some() && self.store.get(key).is_none()) {
+            return;
+        }
         self.reveals.borrow_mut().clear();
+        if self.current != id {
+            self.texts.borrow_mut().clear();
+        }
         if let Some(previous) = self.current.take() {
+            if !self.room.owns(&previous) && !self.running.contains_key(&previous) {
+                self.store.unload(&previous);
+            }
             let text = self.input.read(cx).value();
             if !text.is_empty() {
                 self.drafts.insert(previous, text);
@@ -320,7 +416,7 @@ impl MelvenApp {
         }
         let chat = id.as_deref().and_then(|id| self.store.get(id));
         self.input.update(cx, |s, cx| s.set_value(draft, window, cx));
-        if chat.is_some_and(|c| c.picked || !c.items.is_empty()) {
+        if chat.is_some_and(|c| c.picked || !c.empty()) {
             self.input.update(cx, |s, cx| s.focus(window, cx));
             // o terminal abre junto com o chat
             if let Some(id) = &id {
@@ -344,7 +440,7 @@ impl MelvenApp {
             .store
             .chats
             .iter()
-            .find(|c| c.cwd == path && c.items.is_empty() && !self.room.owns(&c.id));
+            .find(|c| c.cwd == path && c.empty() && !self.room.owns(&c.id));
         let id = empty
             .map(|c| c.id.clone())
             .unwrap_or_else(|| self.store.new_chat("claude", path));
@@ -353,6 +449,7 @@ impl MelvenApp {
         }
         self.switch_chat(Some(id), window, cx);
         // a escolha do agente entra do começo: título, um orbe depois do outro, e o botão
+        self.stage.look_again();
         for i in 0..AGENTS.len() + 2 {
             self.fx.forget(&format!("pick-{i}"));
             self.fx.show(&format!("pick-{i}"), false, 1);
@@ -365,7 +462,7 @@ impl MelvenApp {
         if let Some(run) = self.running.remove(id) {
             run.stop.store(true, Ordering::Relaxed);
         }
-        self.close_term(id);
+        self.close_term(id, cx);
         let path = self.store.chats[at].cwd.clone();
         self.leave(id);
         self.side.unread.remove(id);
@@ -376,7 +473,7 @@ impl MelvenApp {
             self.current = None;
             self.enter_room(&open, window, cx);
         } else if self.current.as_deref() == Some(id) {
-            let next = self.store.in_project(&path).into_iter().find(|c| c.id != id && !c.items.is_empty());
+            let next = self.store.in_project(&path).into_iter().find(|c| c.id != id && !c.empty());
             match next.map(|c| c.id.clone()) {
                 Some(next) => self.switch_chat(Some(next), window, cx),
                 None => self.new_chat(&path, window, cx),
@@ -386,11 +483,13 @@ impl MelvenApp {
         let Some(at) = self.store.chats.iter().position(|c| c.id == id) else { return };
         let chat = self.store.chats.remove(at);
         self.drafts.remove(id);
-        self.attached.remove(id);
+        if self.attached.remove(id).is_some() {
+            self.prune_thumbs();
+        }
         self.chat_over = None;
         self.tip_over = None;
         // um chat vazio não tem o que recuperar
-        if !chat.items.is_empty() {
+        if !chat.empty() {
             self.toast(toast::Kind::Info, "Chat deleted", Some(toast::Act::Undo(at, Box::new(chat))), cx);
         } else {
             let _ = std::fs::remove_dir_all(attach::dir(id));
@@ -402,7 +501,7 @@ impl MelvenApp {
         let id = chat.id.clone();
         // a linha que estava saindo da lista dá lugar à dele
         self.stay(&id);
-        self.store.chats.insert(at.min(self.store.chats.len()), chat);
+        self.store.restore(at, chat);
         self.reseat(&id);
         self.save_chats(cx);
         self.switch_chat(Some(id), window, cx);
@@ -443,7 +542,7 @@ impl MelvenApp {
     fn pick_agent(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.current.clone() {
             if self.store.get(&id).is_some_and(|c| c.agent != agent) {
-                self.close_term(&id);
+                self.close_term(&id, cx);
             }
             if let Some(c) = self.store.get_mut(&id) {
                 if c.agent != agent {
@@ -458,6 +557,9 @@ impl MelvenApp {
                 self.side.show(&cwd);
             }
             self.open_term(&id, cx);
+            if agent == "ollama" {
+                self.wake_ollama(cx);
+            }
             // foi criada pelo "Add chat" de uma sala
             if let Some((chat, room)) = self.room.joining.take_if(|(chat, _)| *chat == id) {
                 self.ask_join(&chat, &room, window, cx);
@@ -486,11 +588,12 @@ impl MelvenApp {
         .detach();
     }
 
-    fn close_term(&mut self, id: &str) {
+    fn close_term(&mut self, id: &str, cx: &mut Context<Self>) {
         self.terms.remove(id);
         self.menus.remove(id);
         self.voices.remove(id);
         self.calls.remove(id);
+        self.call_ended(id, cx);
         self.services.closed(id);
     }
 
@@ -541,8 +644,17 @@ impl MelvenApp {
         if self.running.contains_key(&id) && self.store.get(&id).is_some_and(|c| c.agent == "ollama") {
             return;
         }
+        // ligar pelo comando do agente segue a mesma regra do botão
+        let calls = plain && self.store.get(&id).and_then(|c| term::dial(&c.agent)) == Some(text.as_str());
+        if calls && !self.voices.contains(&id) && self.busy_line(&id, cx) {
+            self.input.update(cx, |s, cx| s.set_value("", window, cx));
+            return;
+        }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         let files = self.attached.remove(&id).unwrap_or_default();
+        if !files.is_empty() {
+            self.prune_thumbs();
+        }
         self.send_text(text, files, cx);
     }
 
@@ -628,6 +740,7 @@ impl MelvenApp {
         self.running.insert(id.clone(), run);
         self.glide.to.set(f32::INFINITY);
         self.settle.set(soon(400));
+        self.save_chats(cx);
         cx.notify();
         let Some((history, model, think)) = ollama else {
             let pictures = files.into_iter().filter(|f| attach::is_picture(f)).collect();
@@ -661,6 +774,43 @@ impl MelvenApp {
     }
 
     /// Desliga a voz do agente no chat atual; o que ele estiver fazendo continua.
+    /// Começa a ligação do agente, como o comando digitado, sem mexer no que está escrito no campo.
+    pub fn dial(&mut self, id: &str, cx: &mut Context<Self>) {
+        /// Quanto esperar o agente atender antes de deixar tentar de novo.
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+        let Some(line) = self.store.get(id).and_then(|c| term::dial(&c.agent)) else { return };
+        let id = id.to_string();
+        if self.voices.contains(&id) || self.dialling.as_ref().is_some_and(|(c, _)| *c == id) {
+            return;
+        }
+        let at = std::time::Instant::now();
+        self.call_dialled(&id);
+        self.open_term(&id, cx);
+        if let Some(t) = self.terms.get(&id) {
+            t.send(term::Cmd::Send(line.into()));
+        }
+        self.dialling = Some((id, at));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WAIT).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.dialling.as_ref().is_some_and(|(_, t)| *t == at) {
+                    this.dialling = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn start_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.current.clone()
+            && !self.busy_line(&id, cx)
+        {
+            self.dial(&id, cx);
+        }
+    }
+
     fn stop_voice(&mut self, cx: &mut Context<Self>) {
         self.type_in(term::Cmd::HangUp, cx);
     }
@@ -720,13 +870,19 @@ impl MelvenApp {
                 return;
             }
             Ev::Voice(on) => {
+                if self.dialling.as_ref().is_some_and(|(c, _)| c == id) {
+                    self.dialling = None;
+                }
                 if on {
                     self.voices.insert(id.into());
                     self.call_since.insert(id.into(), std::time::Instant::now());
+                    self.call_joined(id);
+                    self.keep_one_call(id, cx);
                     self.mind_floor(cx);
                     self.mind_wave(cx);
                 } else {
                     self.voices.remove(id);
+                    self.call_ended(id, cx);
                 }
                 cx.notify();
                 return;
@@ -826,7 +982,7 @@ impl MelvenApp {
                 return;
             }
             Ev::Closed(why) => {
-                self.close_term(id);
+                self.close_term(id, cx);
                 if !why.is_empty() {
                     let name = agent_name(self.store.get(id).map_or("", |c| &c.agent));
                     self.toasts.error(term::why_closed(name, &why));
@@ -840,7 +996,7 @@ impl MelvenApp {
             }
             Ev::Block if !self.running.contains_key(id) => return,
             // antes da primeira mensagem, avisos do terminal não viram conversa
-            Ev::Info(_) | Ev::Busy if chat.items.is_empty() => return,
+            Ev::Info(_) | Ev::Busy if chat.empty() => return,
             _ => {}
         }
         // um aviso solto ("Call ended.") não é uma resposta: sem ninguém trabalhando, nada a encerraria
@@ -915,7 +1071,7 @@ impl MelvenApp {
                 run.seg_open = false;
                 parts.push(("error".into(), s));
             }
-            Ev::History(h) => chat.history.push(h),
+            Ev::History(h) => std::sync::Arc::make_mut(&mut chat.history).push(h),
             Ev::Done => {
                 if let Some(Item::Turn { at, took, .. }) = chat.items.last_mut() {
                     *at = store::now();
@@ -960,6 +1116,7 @@ impl MelvenApp {
             // (o texto novo leva até 1 s para aparecer inteiro)
             self.follow_end();
             if writing {
+                self.news.set(self.glide.to.get().is_finite());
                 self.settle.set(soon(1400));
             }
         }
@@ -1042,11 +1199,20 @@ impl MelvenApp {
             return;
         }
         self.popup = Popup::Models;
-        if self.models.as_ref().is_some_and(|(a, l)| *a == agent && !l.is_empty()) {
-            cx.notify();
-            return;
+        self.load_models(agent, cx);
+    }
+
+    /// Os modelos locais mudaram: a lista é lida de novo.
+    pub(crate) fn reload_local_models(&mut self, cx: &mut Context<Self>) {
+        self.load_models("ollama".into(), cx);
+    }
+
+    /// A última lista fica à vista enquanto a nova não chega.
+    fn load_models(&mut self, agent: String, cx: &mut Context<Self>) {
+        if self.models.as_ref().is_none_or(|(a, _)| *a != agent) {
+            self.models = Some((agent.clone(), vec![]));
         }
-        self.models = Some((agent.clone(), vec![]));
+        self.models_loading = true;
         let task = cx.background_spawn({
             let agent = agent.clone();
             async move { backend::model_options(&agent) }
@@ -1054,10 +1220,9 @@ impl MelvenApp {
         cx.spawn(async move |this, cx| {
             let list = task.await;
             let _ = this.update(cx, |me, cx| {
-                if me.models.as_ref().is_some_and(|(a, _)| *a == agent) {
-                    me.models = Some((agent, list));
-                    cx.notify();
-                }
+                me.models_loading = false;
+                me.models = Some((agent, list));
+                cx.notify();
             });
         })
         .detach();
@@ -1117,14 +1282,15 @@ impl MelvenApp {
                         icon_button("help", "question", true, &d)
                             .map(|el| self.tip(el, "help", "Help (F1)", ds::Side::Bottom, cx))
                             .on_click(cx.listener(|this, _, _, cx| this.open_help(cx))),
-                    )),
+                    ))
+                    .children(self.render_update(cx)),
             )
             .child(
                 div()
                     .h_flex()
                     .child(grab(
                         icon_button("min", "minimize", true, &d)
-                            .on_click(|_, window, _| window.minimize_window()),
+                            .on_click(cx.listener(|this, _, window, _| this.minimize(window))),
                     ))
                     .child(grab(
                         icon_button("max", "restore", true, &d).on_click(|_, window, _| window.zoom_window()),
@@ -1152,16 +1318,36 @@ impl MelvenApp {
         })
     }
 
-    /// As mensagens da conversa, iguais no chat aberto e acima dos bichinhos (`room`).
-    fn render_items(&self, chat: &store::Chat, room: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// As mensagens acima dos bichinhos; as mais antigas ficam só no chat aberto.
+    fn render_items(&self, chat: &store::Chat, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let from = chat.items.len().saturating_sub(history::MOST);
+        (from..chat.items.len()).filter_map(|i| self.render_item(chat, i, true, cx)).collect()
+    }
+
+    /// Um texto do chat aberto. O que já foi preparado fica guardado enquanto a conversa está aberta.
+    fn kept_text(&self, at: (usize, usize), text: String, cx: &mut Context<Self>) -> TextView {
+        let state = self.texts.borrow().get(&at).cloned();
+        let state = match state {
+            Some(state) => {
+                state.update(cx, |s, cx| s.set_text(&text, cx));
+                state
+            }
+            None => {
+                let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+                self.texts.borrow_mut().insert(at, state.clone());
+                state
+            }
+        };
+        media::kept(&state, cx)
+    }
+
+    /// Uma mensagem da conversa, igual no chat aberto e acima dos bichinhos (`room`).
+    fn render_item(&self, chat: &store::Chat, i: usize, room: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = ds(cx);
         let last = chat.items.len().saturating_sub(1);
         let run = self.running.get(&chat.id);
-        // com os bichinhos, as mais antigas ficam só no chat aberto
-        let from = if room { chat.items.len().saturating_sub(history::MOST) } else { 0 };
-        let mut thread = vec![];
-        for (i, it) in chat.items.iter().enumerate().skip(from) {
-            match it {
+        {
+            match chat.items.get(i)? {
                 Item::User { t, at, voice, files } => {
                     let bubble = div()
                         .max_w(relative(0.8))
@@ -1179,7 +1365,7 @@ impl MelvenApp {
                         let sent = self.render_sent(i, files, if room { 140. } else { 240. }, cx).max_w(relative(0.8));
                         div().v_flex().items_end().w_full().gap(px(6.)).child(sent).when(!t.is_empty(), |s| s.child(bubble)).into_any_element()
                     };
-                    thread.push(self.message(i, true, *at, t.clone(), content, cx));
+                    Some(self.message(i, true, *at, t.clone(), content, cx))
                 }
                 Item::Turn { parts, at, took, .. } => {
                     let busy = i == last && run.is_some();
@@ -1191,7 +1377,7 @@ impl MelvenApp {
                         .min_w_0()
                         .children(self.render_steps(i, parts, &steps, *took, run.filter(|_| busy), cx));
                     if room && !busy && steps.is_empty() && shown.is_empty() {
-                        continue;
+                        return None;
                     }
                     for &j in &shown {
                         let (kind, text) = &parts[j];
@@ -1218,7 +1404,12 @@ impl MelvenApp {
                                     };
                                     // a imagem aparece embaixo: o lugar dela no texto não precisa de aviso
                                     let shown = if busy { shown } else { media::without_pictures(shown, &chat.cwd) };
-                                    media::markdown(("md", i * 1000 + j), shown, cx).stream_fade(fade)
+                                    if room {
+                                        media::markdown(("md", i * 1000 + j), shown, cx)
+                                    } else {
+                                        self.kept_text((i, j), shown, cx)
+                                    }
+                                    .stream_fade(fade)
                                 })
                                 // só no fim, quando os caminhos já chegaram inteiros
                                 .when(!busy, |s| s.children(self.render_media(i * 1000 + j, text, &chat.cwd, if room { 220. } else { 420. }, cx))),
@@ -1230,7 +1421,7 @@ impl MelvenApp {
                                 .text_size(px(14.))
                                 .line_height(px(22.))
                                 .text_color(d.text_primary)
-                                .child(voice_line(media::markdown(("md", i * 1000 + j), talk::mend_links(text), cx), &d)),
+                                .child(voice_line(self.kept_text((i, j), talk::mend_links(text), cx), &d)),
                             "error" => div()
                                 .text_size(px(14.))
                                 .line_height(px(22.))
@@ -1258,20 +1449,122 @@ impl MelvenApp {
                         .child(body)
                         .into_any_element();
                     if busy {
-                        thread.push(row);
+                        Some(row)
                     } else {
                         let text: Vec<&str> =
                             shown.iter().filter(|&&j| ["md", "voice"].contains(&parts[j].0.as_str())).map(|&j| parts[j].1.as_str()).collect();
-                        thread.push(self.message(i, false, *at, text.join("\n\n"), row, cx));
+                        Some(self.message(i, false, *at, text.join("\n\n"), row, cx))
                     }
                 }
             }
         }
-        thread
+    }
+
+    /// As mensagens perto da vista; as outras são um espaço da altura delas (`flow.rs`).
+    fn render_flow(&self, chat: &store::Chat, selection: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let last = chat.items.len().saturating_sub(1);
+        let busy = self.running.contains_key(&chat.id);
+        let opened: std::collections::HashSet<usize> =
+            self.steps_open.iter().filter(|(c, _)| *c == chat.id).map(|(_, i)| *i).collect();
+        let items: Vec<(u64, f32)> = chat
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                use std::hash::{Hash, Hasher};
+                let mut key = std::hash::DefaultHasher::new();
+                (opened.contains(&i), busy && i == last).hash(&mut key);
+                let size = match it {
+                    Item::User { t, files, .. } => {
+                        (t.len(), files.len()).hash(&mut key);
+                        t.len()
+                    }
+                    Item::Turn { parts, took, .. } => {
+                        (parts.len(), *took > 0.).hash(&mut key);
+                        parts.iter().for_each(|(_, t)| t.len().hash(&mut key));
+                        // o que os agentes fizeram fica fechado: conta só o último texto
+                        parts.iter().rev().find(|(k, _)| k == "md").map_or(0, |(_, t)| t.len())
+                    }
+                };
+                (key.finish(), 38. + size as f32 / 85. * 22.)
+            })
+            .collect();
+        let seen = f32::from(self.scroll.bounds().size.height);
+        let bottom = self.snapping() && self.glide.to.get().is_infinite();
+        let plan = self.flow.borrow_mut().plan(
+            &chat.id,
+            &items,
+            flow::View {
+                top: self.glide.at.get(),
+                height: if seen > 0. { seen } else { 1200. },
+                bottom,
+                selection,
+                pictures: media::READY.load(Ordering::Relaxed),
+            },
+        );
+        if plan.shift != 0. && !bottom {
+            self.glide.shift(plan.shift);
+            self.scroll.set_offset(point(px(0.), px(-self.glide.at.get())));
+        }
+        if plan.more {
+            self.fx.keep_going();
+        }
+        // mede sem mudar nada no desenho
+        let ruler = |i: usize, hidden: bool| {
+            let (flow, key) = (self.flow.clone(), plan.keys[i]);
+            let texts: Vec<_> = self.texts.borrow().range((i, 0)..(i + 1, 0)).map(|(_, s)| s.clone()).collect();
+            canvas(
+                move |bounds, window, cx| {
+                    let scale = window.scale_factor();
+                    let size = flow::Size {
+                        key,
+                        width: bounds.size.width.into(),
+                        // em pixels inteiros da tela: com a fração, o texto balançava 1 px a cada medida
+                        height: (f32::from(bounds.size.height) * scale).round() / scale,
+                        ready: !texts.iter().any(|s| s.read(cx).is_parsing()),
+                    };
+                    if hidden {
+                        flow.borrow_mut().hidden(i, size);
+                    } else if flow.borrow_mut().drawn(i, size) {
+                        window.request_animation_frame();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+        };
+        let draw = |i: usize, hidden: bool, cx: &mut Context<Self>| {
+            self.measuring.set(hidden);
+            let item = self.render_item(chat, i, false, cx);
+            self.measuring.set(false);
+            let pictures = match &chat.items[i] {
+                Item::User { files, .. } => !files.is_empty(),
+                Item::Turn { parts, .. } => parts.iter().any(|(k, t)| k == "md" && media::cites(t, &chat.cwd)),
+            };
+            if pictures {
+                self.flow.borrow_mut().has_pictures(i);
+            }
+            div().relative().v_flex().flex_none().w_full().children(item).child(ruler(i, hidden))
+        };
+        let mut out: Vec<AnyElement> = plan
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| match slot {
+                flow::Slot::Draw => draw(i, false, cx).into_any_element(),
+                flow::Slot::Space(h) => div().flex_none().h(px(*h)).into_any_element(),
+            })
+            .collect();
+        for &i in &plan.measure {
+            // a mesma largura da coluna, sem ocupar lugar nem aparecer
+            out.push(div().absolute().top_0().left(px(24.)).right(px(24.)).invisible().child(draw(i, true, cx)).into_any_element());
+        }
+        out
     }
 
     /// As mensagens da conversa aberta; quem a desenha é a view `thread::Thread`.
-    fn render_thread(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_thread(&self, selection: bool, cx: &mut Context<Self>) -> AnyElement {
         let d = ds(cx);
         let Some(chat) = self.current.as_deref().and_then(|id| self.store.get(id)) else {
             return div().into_any_element();
@@ -1290,16 +1583,16 @@ impl MelvenApp {
         let agent = chat.agent.clone();
         let mut thread = div()
             .v_flex()
-            .gap(px(28.))
+            .gap(px(flow::GAP))
             .w_full()
             .max_w(px(688.))
             .flex_1()
             .flex_shrink_0()
             .mx_auto()
-            .pt(px(48.))
+            .pt(px(flow::TOP))
             .px(px(24.))
             .pb(px(64.));
-        if chat.items.is_empty() {
+        if chat.empty() {
             thread = thread.child(
                 div()
                     .v_flex()
@@ -1317,8 +1610,31 @@ impl MelvenApp {
                     ),
             );
         }
-        thread = thread.children(self.render_items(chat, false, cx));
-        div()
+        thread = thread.relative().children(self.render_flow(chat, selection, cx));
+        // subiu mais de meia tela: um botão leva de volta ao fim
+        let away = self.glide.to.get().is_finite();
+        if !away {
+            self.news.set(false);
+        }
+        let left = f32::from(self.scroll.max_offset().y).abs() + f32::from(self.scroll.offset().y);
+        let far = away && left > f32::from(self.scroll.bounds().size.height) / 2.;
+        let to_end = self.fx.show("to-end", far, 130).map(|t| {
+            let _shade = ds::faded(t);
+            div().absolute().bottom(px(12.)).left_0().right_0().flex().justify_center().child(
+                ds::to_end_button("to-end", self.news.get(), &d)
+                    .opacity(t)
+                    // não começa uma seleção de texto
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.glide.to.set(f32::INFINITY);
+                        cx.notify();
+                    })),
+            )
+        });
+        let list = div()
             .id("thread")
             .flex_1()
             .min_h_0()
@@ -1336,17 +1652,44 @@ impl MelvenApp {
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                         this.wheel_chat(event, cx)
                     }))
+                    .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                        this.flow.borrow_mut().press(true);
+                        cx.notify();
+                    }))
+                    .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
+                        this.flow.borrow_mut().press(false);
+                        cx.notify();
+                    }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.flow.borrow_mut().press(false)))
                     .child(thread),
+            );
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            // o texto some na cor do fundo antes de chegar no composer
+            .child(
+                div().absolute().left(px(12.)).right(px(12.)).bottom_0().h(px(56.)).flex().justify_center().child(
+                    // só na coluna do chat: de ponta a ponta apagava o contorno da sidebar
+                    div().w_full().max_w(px(688.)).h_full().bg(linear_gradient(
+                        0.,
+                        linear_color_stop(d.surface, 0.),
+                        linear_color_stop(d.surface.opacity(0.), 1.),
+                    )),
+                ),
             )
+            .children(to_end)
             .into_any_element()
     }
 
     fn render_chat(&self, cx: &mut Context<Self>) -> AnyElement {
-        let d = ds(cx);
         let Some(chat) = self.current.as_deref().and_then(|id| self.store.get(id)) else {
             return div().flex_1().into_any_element();
         };
-        if chat.items.is_empty() && !chat.picked {
+        if chat.empty() && !chat.picked {
             return self.render_picker(cx).into_any_element();
         }
         let area = div()
@@ -1365,23 +1708,6 @@ impl MelvenApp {
                         div().absolute().inset_0().children(self.thread.clone().map(|t| {
                             AnyView::from(t).cached(StyleRefinement::default().size_full())
                         })),
-                    )
-                    // o texto some na cor do fundo antes de chegar no composer
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(12.))
-                            .right(px(12.))
-                            .bottom_0()
-                            .h(px(56.))
-                            .flex()
-                            .justify_center()
-                            // só na coluna do chat: de ponta a ponta apagava o contorno da sidebar
-                            .child(div().w_full().max_w(px(688.)).h_full().bg(linear_gradient(
-                                0.,
-                                linear_color_stop(d.surface, 0.),
-                                linear_color_stop(d.surface.opacity(0.), 1.),
-                            ))),
                     ),
             )
             .child(
@@ -1498,6 +1824,7 @@ impl MelvenApp {
             "codex" => Some(272_000),
             "gemini" => Some(1_000_000),
             "ollama" => Some(backend::OLLAMA_WINDOW),
+            "opencode" => Some(opencode::window()),
             _ => None,
         };
         let pct = window_size
@@ -1613,7 +1940,7 @@ impl MelvenApp {
             return div();
         };
         let agent = chat.agent.clone();
-        let fixed = !chat.items.is_empty();
+        let fixed = !chat.empty();
         let working = self.running.contains_key(&chat.id);
         let empty = self.input.read(cx).value().trim().is_empty() && self.attached.get(&chat.id).is_none_or(Vec::is_empty);
         let model = chat
@@ -1712,8 +2039,8 @@ impl MelvenApp {
                 .when(!call.mic && !call.connecting, |s| s.bg(hover))
                 .map(|el| self.tip(el, "mute", if call.mic || call.connecting { "Mute" } else { "Unmute" }, ds::Side::Top, cx))
                 .on_click(cx.listener(|this, _, _, cx| this.mute(cx)));
-            let end = icon_button("stop-voice", "close", false, &d)
-                .map(|el| self.tip(el, "stop-voice", "End voice", ds::Side::Top, cx))
+            let end = ds::icon_button_tone("stop-voice", "phone", false, true, &d)
+                .map(|el| self.tip(el, "stop-voice", "Leave call", ds::Side::Top, cx))
                 .on_click(cx.listener(|this, _, _, cx| this.stop_voice(cx)));
             div()
                 .h_flex()
@@ -1739,6 +2066,14 @@ impl MelvenApp {
                 .child(self.wave.clone())
                 .child(mute)
                 .child(end)
+        });
+        let calling = self.dialling.as_ref().is_some_and(|(c, _)| *c == chat.id);
+        let call_btn = (!voice && term::dial(&agent).is_some()).then(|| {
+            // as ondas são conversar; o microfone, que lembra ditado, só silencia
+            icon_button("start-voice", "voice", false, &d)
+                .when(calling, |s| s.bg(hover))
+                .map(|el| self.tip(el, "start-voice", if calling { "Calling…" } else { "Start a voice conversation" }, ds::Side::Top, cx))
+                .on_click(cx.listener(|this, _, _, cx| this.start_voice(cx)))
         });
         // com algo escrito dá para mandar mesmo com ele trabalhando
         let action = if working && (empty || agent == "ollama") {
@@ -1799,6 +2134,7 @@ impl MelvenApp {
                     .child(self.render_usage(chat, cx))
                     .child(div().flex_1())
                     .children(call_bar)
+                    .children(call_btn)
                     .child(action),
             )
     }
@@ -1808,6 +2144,11 @@ impl MelvenApp {
         let d = ds(cx);
         let hover = d.hover;
         let mono = cx.theme().mono_font_family.clone();
+        if let Some(sheet) = ask::read(menu) {
+            let sheet = self.render_sheet(sheet, menu.selected, cx);
+            return self.menu_card(sheet, t, &d);
+        }
+        // uma tela que o app não entende aparece como veio
         let mut list = div().id("term-menu").v_flex().max_h(px(420.)).overflow_y_scroll();
         let link = menu.link();
         for (i, line) in menu.lines.iter().enumerate() {
@@ -1843,6 +2184,10 @@ impl MelvenApp {
                 }),
             });
         }
+        self.menu_card(list.into_any_element(), t, &d)
+    }
+
+    fn menu_card(&self, list: AnyElement, t: f32, d: &Ds) -> AnyElement {
         div()
             .absolute()
             .left_0()
@@ -1869,8 +2214,8 @@ impl MelvenApp {
             .absolute()
             .left_0()
             .bottom(px(40.))
-            .w(px(260.))
-            .max_h(px(320.))
+            .w(px(340.))
+            .max_h(px(420.))
             .overflow_y_scroll()
             .p(px(6.))
             .rounded(px(14.))
@@ -1884,6 +2229,7 @@ impl MelvenApp {
                     .on_click(cx.listener(|this, _, window, cx| this.set_model(None, window, cx))),
             );
         match &self.models {
+            Some((_, l)) if l.is_empty() && !self.models_loading => list = list.child(self.local_menu_note(cx)),
             Some((_, l)) if l.is_empty() => {
                 list = list.child(
                     div()
@@ -1910,6 +2256,10 @@ impl MelvenApp {
                 }
             }
             None => {}
+        }
+        if !self.models_loading {
+            let have = self.models.as_ref().map(|(_, l)| l.as_slice()).unwrap_or_default();
+            list = list.child(self.render_downloads(have, &d, cx));
         }
         // abre para cima: entra subindo 4px
         list.opacity(t).bottom(px(40. - 4. * (1. - t)))
@@ -2052,13 +2402,20 @@ pub fn dialog_bare(
 impl Render for MelvenApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.catch_up();
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|id| self.running.contains_key(id))
-        {
-            // atualiza o contador de segundos enquanto algum chat responde
-            window.request_animation_frame();
+        // O contador muda uma vez por segundo. Texto, transições e animações
+        // já têm seus próprios avisos.
+        if self.scene_visible(window) && !self.clock_pending && let Some(run) = self.current.as_ref().and_then(|id| self.running.get(id)) {
+            self.clock_pending = true;
+            let wait = 1000 - run.started.elapsed().subsec_millis();
+            cx.spawn(async move |this, cx| {
+                smol::Timer::after(std::time::Duration::from_millis(wait.into())).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.clock_pending = false;
+                    if app.current.as_ref().is_some_and(|id| app.running.contains_key(id)) {
+                        cx.notify();
+                    }
+                });
+            }).detach();
         }
         let folder = self.folder();
         self.sync_files(folder.as_deref(), window, cx);
@@ -2120,6 +2477,7 @@ impl Render for MelvenApp {
                         .child(self.render_rail(cx))
                 }))
                 .children(self.render_side_button(cx))
+                .children(self.render_calling_dot(cx))
                 .into_any_element()
         } else {
             self.render_home(window, cx)
@@ -2127,7 +2485,7 @@ impl Render for MelvenApp {
         // o diálogo de workspace e de projeto abre por cima de qualquer tela
         let ws_form = self.render_workspace_form(window, cx);
         // Clique fora fecha os menus.
-        let menu_open = matches!(self.popup, Popup::Models | Popup::Attach | Popup::Switcher | Popup::Usage | Popup::SideAdd | Popup::SideMenu | Popup::Sort) || self.picking();
+        let menu_open = matches!(self.popup, Popup::Models | Popup::Attach | Popup::Switcher | Popup::Usage | Popup::Calls | Popup::SideAdd | Popup::SideMenu | Popup::Sort | Popup::Update) || self.picking();
         let root = div()
             .id("root")
             .track_focus(&self.focus)
@@ -2211,9 +2569,11 @@ impl Render for MelvenApp {
             })
             .children(ws_form)
             .children(room_dialogs.into_iter().flatten())
+            .children(self.render_make(window, cx))
             .children(self.render_confirm(cx))
             .children(self.render_pet_menu(cx))
             .children(self.render_pet_ask(cx))
+            .children(self.render_call_ask(cx))
             .children(self.render_room_add(cx))
             .children(self.render_side_menu(cx))
             .children(self.render_rename(window, cx))
@@ -2227,6 +2587,7 @@ impl Render for MelvenApp {
                 s.child(self.render_settings((t, lift), window, cx))
             })
             .children(self.render_help(window, cx))
+            .children(self.render_whatsnew(cx))
             .children(self.render_toasts(cx));
         // Os quadros só são redesenhados quando algo pede. Se alguma transição de
         // abrir/fechar está no meio, pede o próximo quadro (senão ela trava até o
@@ -2386,7 +2747,10 @@ fn voice_line(t: impl IntoElement, d: &ds::Ds) -> Div {
 const APP_ID: &str = "melven";
 
 fn main() -> std::io::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "linux")]
+    cache::give_memory_back();
+    let mut args: Vec<String> = std::env::args().collect();
+    update::take_args(&mut args);
     store::adopt_old();
     if let Err(e) = store::keep_private() {
         eprintln!("could not protect the data folder: {e}");
@@ -2445,7 +2809,11 @@ fn main() -> std::io::Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             // fechar o app fecha os agentes
-            cx.on_app_quit(|_| async { term::close_all() }).detach();
+            cx.on_app_quit(|_| async {
+                term::close_all();
+                ollama::stop();
+            })
+            .detach();
             ds::add_fonts(cx);
             ds::set_theme(ds::system_dark(), None, cx);
             let bounds = Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx));
@@ -2472,12 +2840,8 @@ fn main() -> std::io::Result<()> {
                 window.set_window_title("Melven");
                 let app = cx.new(|cx| MelvenApp::new(store, workspace, window, cx));
                 let thread = cx.new(|cx| thread::Thread::new(&app, cx));
-                app.update(cx, |app, cx| {
+                app.update(cx, |app, _| {
                     app.thread = Some(thread);
-                    if !settings::which("tmux") {
-                        app.toasts.error("Melven needs tmux to run your agents. Install it with your system's package manager and open Melven again.");
-                        cx.notify();
-                    }
                 });
                 let me = app.downgrade();
                 window
@@ -2495,6 +2859,15 @@ fn main() -> std::io::Result<()> {
                         }
                     })
                     .detach();
+                let me = app.downgrade();
+                cx.on_app_quit(move |cx| {
+                    let _ = me.update(cx, |app, _| {
+                        if let Err(e) = app.store.finish() { eprintln!("Could not finish chat archive: {e}"); }
+                        // depois de tudo gravado
+                        app.finish_update();
+                    });
+                    async {}
+                }).detach();
                 let me = app.downgrade();
                 window.on_window_should_close(cx, move |_, cx| me.update(cx, |app, cx| app.may_quit(cx)).unwrap_or(true));
                 app
@@ -2556,7 +2929,7 @@ mod tests {
     fn a_call_takes_the_title_the_agent_gave() {
         let start = |voice| Chat {
             title: "Oi, tudo bem?".into(),
-            items: vec![Item::User { t: "Oi, tudo bem?".into(), at: 0., voice, files: vec![] }],
+            items: vec![Item::User { t: "Oi, tudo bem?".into(), at: 0., voice, files: vec![] }].into(),
             ..Chat::default()
         };
         let mut c = start(true);

@@ -1,18 +1,16 @@
-//! Um terminal de verdade por chat: o `claude`, o `codex` ou o `agy` roda dentro de um tmux
-//! só do app, com a configuração normal da pessoa. O que ela escreve vai para esse terminal;
+//! Um terminal de verdade por chat: o `claude`, o `codex` ou o `agy` roda num terminal
+//! escondido (`pty`), com a configuração normal da pessoa. O que ela escreve vai para esse terminal;
 //! a conversa vem do arquivo que o próprio agente grava, e os menus vêm da tela.
 use crate::services::{End, Task};
 use crate::backend::{Ev, short};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-const COLS: &str = "80";
-const ROWS: &str = "50";
+const COLS: usize = 80;
 
 /// Conversas já ligadas a um chat, para dois chats na mesma pasta não pegarem a mesma.
 static TAKEN: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
@@ -44,7 +42,7 @@ pub enum Cmd {
     SendWith(String, Vec<PathBuf>),
     /// texto colado numa tela do agente, sem dar Enter
     Paste(String),
-    /// tecla com o nome do tmux (Up, Enter, Escape…) ou um caractere
+    /// tecla pelo nome (Up, Enter, Escape…) ou um caractere
     Key(String),
     /// escolhe a opção: anda até ela e confirma
     Pick(usize),
@@ -194,10 +192,17 @@ impl Term {
             let ev = |e: Ev| {
                 let _ = ev_tx.send_blocking(e);
             };
+            if agent == "opencode" {
+                // não é um terminal: conversa por mensagens
+                if let Err(e) = crate::opencode::run(&cwd, session, rx, &ev) {
+                    ev(Ev::Closed(e));
+                }
+                return;
+            }
             if let Err(e) = run(&id, &agent, &cwd, session, &rx, &ev) {
                 ev(Ev::Closed(e));
             }
-            let _ = tmux(&["kill-session", "-t", &format!("={id}")]);
+            crate::pty::close(&id);
         });
         (Term { tx }, ev_rx)
     }
@@ -207,83 +212,12 @@ impl Term {
     }
 }
 
-// ---------------------------------------------------------------- tmux
-
-fn socket(pid: u32) -> PathBuf {
-    crate::store::data_dir().join(format!("terminal-{pid}.sock"))
-}
-
-fn tmux_at(sock: &Path, args: &[&str], input: Option<&str>) -> Result<String, String> {
-    let mut cmd = Command::new("tmux");
-    cmd.arg("-S").arg(sock).args(["-f", "/dev/null"]).args(args);
-    // o app pode ter sido aberto de dentro de outro agente ou de outro tmux
-    for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy();
-        if k.starts_with("CLAUDE") || k.starts_with("TMUX") {
-            cmd.env_remove(&*k);
-        }
-    }
-    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "tmux is needed to run the agents and was not found".to_string(),
-        _ => format!("Could not start tmux: {e}"),
-    })?;
-    if let (Some(text), Some(mut pipe)) = (input, child.stdin.take()) {
-        let _ = pipe.write_all(text.as_bytes());
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(short(&String::from_utf8_lossy(&out.stderr), 300))
-    }
-}
-
-fn tmux(args: &[&str]) -> Result<String, String> {
-    tmux_at(&socket(std::process::id()), args, None)
-}
-
-/// Um caminho como o tmux o lê ao pé da letra: nele, `#(…)` executa um comando e um `;` no fim começa outro.
-fn literal(path: &str) -> String {
-    let path = path.replace('#', "##");
-    path.strip_suffix(';').map(|p| format!("{p}\\;")).unwrap_or(path)
-}
-
-/// O vigia que fecha os agentes se o app for derrubado sem fechá-los.
-fn guard(pid: u32, sock: &Path) -> String {
-    let sock = crate::status::quote(&sock.display().to_string());
-    literal(&format!("while kill -0 {pid} 2>/dev/null; do sleep 2; done; tmux -S {sock} kill-server"))
-}
-
-/// Abre um programa num terminal novo do tmux do app.
-fn open_session(id: &str, cols: &str, cwd: &str, line: &[String]) -> Result<(), String> {
-    std::fs::create_dir_all(crate::store::data_dir()).map_err(|e| e.to_string())?;
-    let sock = socket(std::process::id());
-    let guard = guard(std::process::id(), &sock);
-    let folder = literal(cwd);
-    let first = !sock.exists();
-    let mut args: Vec<&str> = vec!["start-server"];
-    for (k, v) in [("status", "off"), ("focus-events", "on"), ("escape-time", "0"), ("remain-on-exit", "on")] {
-        args.extend([";", "set", "-g", k, v]);
-    }
-    args.extend([";", "new-session", "-d", "-s", id, "-x", cols, "-y", ROWS, "-c", &folder, "--"]);
-    args.extend(line.iter().map(String::as_str));
-    if first {
-        args.extend([";", "run-shell", "-b", &guard]);
-    }
-    tmux(&args).map(|_| ())
-}
-
 /// Fecha todos os terminais deste app.
 pub fn close_all() {
-    let sock = socket(std::process::id());
-    if sock.exists() {
-        let _ = tmux(&["kill-server"]);
-        let _ = std::fs::remove_file(sock);
-    }
+    crate::pty::close_all();
 }
 
-/// Fecha terminais que sobraram de um app que morreu sem fechar os dele.
+/// Apaga o que sobrou das versões que usavam o tmux (até a 0.69) e as cópias antigas do uso.
 pub fn sweep() {
     crate::status::sweep();
     for entry in std::fs::read_dir(crate::store::data_dir()).into_iter().flatten().flatten() {
@@ -292,7 +226,6 @@ pub fn sweep() {
         if let Some(pid) = pid
             && !Path::new(&format!("/proc/{pid}")).exists()
         {
-            let _ = tmux_at(&entry.path(), &["kill-server"], None);
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -339,7 +272,7 @@ fn agy_task(line: &str) -> bool {
     line.trim_start().strip_prefix("● [").is_some_and(|l| l.as_bytes().get(8) == Some(&b']') && l.as_bytes()[2] == b':')
 }
 
-#[derive(Debug, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 struct Screen {
     /// a caixa de texto está pronta para receber mensagem
     ready: bool,
@@ -419,6 +352,12 @@ fn read_screen(agent: &str, title: &str, text: &str) -> Screen {
     }
 }
 
+/// O menu desta tela, para os testes de quem o desenha.
+#[cfg(test)]
+pub fn menu_on(agent: &str, text: &str) -> Option<Menu> {
+    read_screen(agent, "", text).menu
+}
+
 /// Quantas imagens estão anexadas na caixa de texto.
 fn pictures_in(agent: &str, text: &str) -> usize {
     if agent == "gemini" {
@@ -442,8 +381,8 @@ fn chosen_model(lines: &[&str]) -> Option<String> {
 /// Onde o menu começa: depois da última régua, ou do último trecho da conversa.
 fn menu_start(lines: &[&str]) -> usize {
     let edge = |l: &str| {
-        let t = l.trim();
-        t.chars().count() >= 40 && t.chars().all(|c| matches!(c, '─' | '▔' | '━'))
+        // recuada, a linha é de dentro do menu (o fim do plano do Claude); na borda pode haver um aviso
+        l.starts_with("▔▔▔▔") || (l.chars().count() >= 40 && l.chars().all(|c| matches!(c, '─' | '━')))
     };
     if let Some(i) = lines.iter().rposition(|l| edge(l)) {
         return i + 1;
@@ -476,7 +415,7 @@ fn menu_of(area: &[&str]) -> Menu {
         while let Some(l) = usize::try_from(i).ok().and_then(|i| menu.lines.get(i)) {
             match indent(l) {
                 _ if l.is_empty() => break,
-                n if n == col && !label(l).starts_with('↑') && (numbered(l) || !by_number) => options.push(i as usize),
+                n if n == col && !label(l).starts_with('↑') && (numbered(l) || !by_number || label(l).starts_with('▸')) => options.push(i as usize),
                 _ => {} // continuação da opção de cima
             }
             i += step;
@@ -507,13 +446,13 @@ pub fn commands(agent: &str, cwd: &str) -> Option<Vec<(String, String)>> {
         "claude" => "claude",
         "codex" => "codex",
         "gemini" => "agy",
+        "opencode" => return crate::opencode::commands(cwd),
         _ => return None,
     };
     let id = format!("commands-{agent}-{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos());
-    let target = format!("={id}:");
     // bem largo, para cada comando caber em uma linha
-    open_session(&id, "300", cwd, &[bin.into()]).ok()?;
-    let shot = || tmux(&["capture-pane", "-p", "-t", &target]).unwrap_or_default();
+    crate::pty::open(&id, 300, cwd, &[bin.into()]).ok()?;
+    let shot = || crate::pty::screen(&id).unwrap_or_default();
     let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
     let mut found: Vec<(String, String)> = vec![];
     let ready = (0..40).any(|_| {
@@ -522,7 +461,7 @@ pub fn commands(agent: &str, cwd: &str) -> Option<Vec<(String, String)>> {
     });
     if ready {
         wait(1000);
-        let _ = tmux(&["send-keys", "-t", &target, "-l", "/"]);
+        let _ = crate::pty::typing(&id, "/");
         wait(1000);
         let mut idle = 0;
         // para quando algumas voltas seguidas não trazem nada novo (a lista recomeça ou acaba)
@@ -534,11 +473,11 @@ pub fn commands(agent: &str, cwd: &str) -> Option<Vec<(String, String)>> {
                 }
             }
             idle = if found.len() == before { idle + 1 } else { 0 };
-            let _ = tmux(&["send-keys", "-t", &target, "Down"]);
+            let _ = crate::pty::key(&id, "Down");
             wait(35);
         }
     }
-    let _ = tmux(&["kill-session", "-t", &format!("={id}")]);
+    crate::pty::close(&id);
     (!found.is_empty()).then_some(found)
 }
 
@@ -1026,7 +965,9 @@ const MELVEN: &str = "The person reads this conversation in Melven, a desktop ap
 Charts drawn with the chart tool appear right in the chat: pass the rows in `data`, so the app can draw them. \
 Local PNG, JPG and WebP images appear in the chat when your reply contains their file path. \
 So do not open an image viewer, browser or other program (xdg-open and the like) to show a chart or an image, \
-and do not make an image file of a chart that the chart tool can draw, unless the person asks for it.";
+and do not make an image file of a chart that the chart tool can draw, unless the person asks for it. \
+Reports from subagents, finished background commands and other internal notices are not messages for the person: \
+in a voice call, never announce them as a message that arrived; say only what they mean for the work, or nothing.";
 
 /// Uma mensagem esperando a vez, com os caminhos das imagens dela.
 struct Msg {
@@ -1091,10 +1032,9 @@ fn run(
     let mut calls = session.as_deref().filter(|_| agent == "gemini").map_or(0, |s| agy_calls(s).len());
     let mut calls_at: Option<SystemTime> = None;
     let mut cut = String::new();
-    open_session(id, COLS, cwd, &line)?;
+    crate::pty::open(id, COLS, cwd, &line)?;
 
-    let target = format!("={id}:");
-    let key = |k: &str| tmux(&["send-keys", "-t", &target, k]).map(|_| ());
+    let key = |k: &str| crate::pty::key(id, k);
     let mut queue: Vec<Msg> = vec![];
     // último texto enviado, para achar a conversa nova e conferir se o Enter pegou
     let mut sent: Option<(String, Instant)> = None;
@@ -1110,6 +1050,7 @@ fn run(
     let mut opened = false;
     let mut voice = false;
     let mut hot = Instant::now();
+    let mut previous = None;
     let mut call = Call::default();
     let mut player = Player::new();
     // as falas da ligação do Antigravity, e as mensagens escritas, que não são falas
@@ -1126,7 +1067,6 @@ fn run(
     }
     // esperando a vez de falar, e quando procurou os sons dele
     let mut relay: Option<(crate::relay::Relay, Instant)> = None;
-    let mut root = 0;
     // como o microfone deve ficar (só depois que a pessoa segurou para falar)
     let mut mic: Option<bool> = None;
     let mut pressed: Option<Instant> = None;
@@ -1182,15 +1122,16 @@ fn run(
                     }
                 }
                 Cmd::Paste(t) => {
-                    tmux_at(&socket(std::process::id()), &["load-buffer", "-b", id, "-"], Some(&t))?;
-                    tmux(&["paste-buffer", "-p", "-d", "-b", id, "-t", &target])?;
+                    crate::pty::paste(id, &t)?;
                 }
                 Cmd::Key(k) if k.chars().count() == 1 => {
-                    // sozinho, o `;` separaria dois comandos do tmux
-                    let k = if k == ";" { "\\;" } else { &k };
-                    tmux(&["send-keys", "-t", &target, "-l", k])?;
+                    crate::pty::typing(id, &k)?;
                 }
-                Cmd::Key(k) => key(&k)?,
+                Cmd::Key(k) => {
+                    // parou: o pedido que ele devolve para a caixa não pode ser mandado de novo
+                    retried |= k == "Escape";
+                    key(&k)?
+                }
                 Cmd::Pick(to) => {
                     if let Some(m) = menu.as_ref().filter(|m| to < m.options.len()) {
                         let step = if to < m.selected { "Up" } else { "Down" };
@@ -1206,20 +1147,22 @@ fn run(
             next = rx.try_recv().ok();
         }
 
-        let shot = tmux(&["display-message", "-p", "-t", &target, "#{pane_dead} #{pane_pid} #{pane_title}", ";", "capture-pane", "-p", "-t", &target])?;
-        let (head, body) = shot.split_once('\n').unwrap_or((&shot, ""));
-        let (dead, title) = head.split_once(' ').unwrap_or((head, ""));
-        let (pid, title) = title.split_once(' ').unwrap_or((title, ""));
-        root = pid.parse().unwrap_or(root);
+        let rev = previous.as_ref().map(|(rev, _, _)| *rev);
+        if let Some((revision, shot)) = crate::pty::changed(id, rev)? {
+            let parsed = read_screen(agent, &shot.title, &shot.text);
+            previous = Some((revision, shot, parsed));
+        }
+        let (_, shot, parsed) = previous.as_ref().expect("first terminal snapshot");
+        let (pid, dead, body) = (shot.pid, shot.dead, &shot.text);
         // ele pode abrir outro som enquanto espera
         if let Some((r, looked)) = relay.as_mut().filter(|r| r.1.elapsed().as_millis() > r.0.every()) {
             let all = crate::relay::dump();
-            r.take(&streams(agent, root, &all), &all);
+            r.take(&streams(agent, pid, &all), &all);
             *looked = Instant::now();
         }
-        let mut s = read_screen(agent, title, body);
+        let mut s = parsed.clone();
         if let Some(c) = s.call.as_mut().filter(|c| agent == "gemini" && !c.connecting)
-            && let Some(on) = pid.parse().ok().and_then(|pid| player.playing(pid))
+            && let Some(on) = player.playing(pid)
         {
             c.speaking = on;
         }
@@ -1295,7 +1238,7 @@ fn run(
         }
         news.into_iter().for_each(ev);
 
-        if dead == "1" {
+        if dead {
             let why = body.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("Pane is dead")).collect::<Vec<_>>();
             let early = since.elapsed().is_ok_and(|d| d.as_secs() < 10);
             return if early { Err(short(&why[why.len().saturating_sub(6)..].join(" "), 400)) } else { ev(Ev::Closed(String::new())); Ok(()) };
@@ -1364,12 +1307,9 @@ fn run(
                 && since(dialled, 15_000)
                 && !queue.iter().any(|t| t.starts_with("/voice")) {
                 dialled = Some(Instant::now());
-                let dial = match agent {
-                    "claude" => "/voice call",
-                    "gemini" => "/voice live",
-                    _ => "/voice",
-                };
-                queue.insert(0, dial.into());
+                if let Some(line) = dial(agent) {
+                    queue.insert(0, line.into());
+                }
             }
         }
         if s.voice != voice && (s.ready || s.working) {
@@ -1401,29 +1341,43 @@ fn run(
         let meanwhile = queue.first().is_some_and(|t| !t.starts_with('/')) && (s.working || !last.starts_with('/')) && tail.is_some() && !left;
         if s.ready && !queue.is_empty() && (!busy || next_slash || voice_first || meanwhile) {
             let Msg { t, pictures } = queue.remove(0);
+            // ao parar, o Claude devolve o pedido para a caixa: o próximo sairia colado nele
+            if agent == "claude" {
+                let mut typed = s.typed.clone();
+                for _ in 0..20 {
+                    if typed.is_empty() {
+                        break;
+                    }
+                    key("C-u")?;
+                    std::thread::sleep(Duration::from_millis(60));
+                    let now = read_screen(agent, "", &crate::pty::screen(id)?).typed;
+                    // sem mudar, o que sobra é a sugestão apagada, que não vai junto
+                    if now == typed {
+                        break;
+                    }
+                    typed = now;
+                }
+            }
             if t.starts_with('/') && pictures.is_empty() {
-                tmux(&["send-keys", "-t", &target, "-l", &t])?;
+                crate::pty::typing(id, &t)?;
                 // dá Enter assim que o comando aparece na caixa
                 let start = Instant::now();
                 while start.elapsed().as_millis() < 400 {
                     std::thread::sleep(Duration::from_millis(15));
-                    if read_screen(agent, "", &tmux(&["capture-pane", "-p", "-t", &target])?).typed == t {
+                    if read_screen(agent, "", &crate::pty::screen(id)?).typed == t {
                         std::thread::sleep(Duration::from_millis(40));
                         break;
                     }
                 }
             } else {
-                let paste = |t: &str| {
-                    tmux_at(&socket(std::process::id()), &["load-buffer", "-b", id, "-"], Some(t))?;
-                    tmux(&["paste-buffer", "-p", "-d", "-b", id, "-t", &target])
-                };
+                let paste = |t: &str| crate::pty::paste(id, t);
                 // o próprio agente troca o caminho colado pela imagem: espera aparecer antes de seguir
                 for (n, path) in pictures.iter().enumerate() {
                     paste(&path.to_string_lossy())?;
                     let start = Instant::now();
                     while start.elapsed().as_millis() < 3000 {
                         std::thread::sleep(Duration::from_millis(40));
-                        if pictures_in(agent, &tmux(&["capture-pane", "-p", "-t", &target])?) > n {
+                        if pictures_in(agent, &crate::pty::screen(id)?) > n {
                             break;
                         }
                     }
@@ -1475,6 +1429,16 @@ fn run(
     }
 }
 
+/// O comando que começa a ligação de cada agente; `None` em quem não tem voz.
+pub fn dial(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude" => Some("/voice call"),
+        "gemini" => Some("/voice live"),
+        "codex" => Some("/voice"),
+        _ => None,
+    }
+}
+
 /// O motivo de o agente ter fechado, curto o bastante para caber num aviso.
 pub fn why_closed(name: &str, why: &str) -> String {
     if why.contains("npm error") && why.contains("EACCES") {
@@ -1489,30 +1453,13 @@ pub fn why_closed(name: &str, why: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_folder_name_is_never_a_command() {
-        let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("it's #(touch ran) s");
-        let mut at = vec![];
-        for (n, name) in ["#(touch ran)", "a#{pid}", "fim;", "it's"].iter().enumerate() {
-            let dir = tmp.path().join(name);
-            std::fs::create_dir(&dir).unwrap();
-            let (id, folder) = (n.to_string(), super::literal(&dir.display().to_string()));
-            super::tmux_at(&sock, &["new-session", "-d", "-s", &id, "-c", &folder, "--", "sleep", "20"], None).unwrap();
-            at.push((id, dir.canonicalize().unwrap()));
+    fn every_call_key_can_be_sent() {
+        // uma tecla desconhecida derruba o chat inteiro
+        for agent in ["claude", "gemini", "codex"] {
+            for k in [false, true].into_iter().flat_map(|up| super::call_keys(agent, up)) {
+                assert!(crate::pty::bytes(k, false).is_some(), "{agent}: {k}");
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        for (id, dir) in at {
-            let pid = super::tmux_at(&sock, &["display-message", "-p", "-t", &format!("={id}:"), "#{pane_pid}"], None).unwrap();
-            assert_eq!(std::fs::read_link(format!("/proc/{}/cwd", pid.trim())).unwrap(), dir);
-        }
-        // o vigia de um app que já não existe fecha os terminais, mesmo com esse nome
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
-        gone.wait().unwrap();
-        super::tmux_at(&sock, &["run-shell", "-b", &super::guard(gone.id(), &sock)], None).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-        assert!(super::tmux_at(&sock, &["list-sessions"], None).is_err());
-        let ran = |d: &std::path::Path| d.join("ran").exists();
-        assert!(!ran(tmp.path()) && !ran(std::path::Path::new(".")) && !ran(&super::home()));
     }
 
     #[test]
@@ -1524,6 +1471,48 @@ mod tests {
     }
 
     use super::*;
+
+    /// Com o agente de verdade: `cargo test stopping -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn stopping_leaves_nothing_for_the_next_command() {
+        let id = format!("para-{}", std::process::id());
+        let (term, rx) = Term::open(&id, "claude", &std::env::current_dir().unwrap().display().to_string(), None);
+        let next = |ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            loop {
+                match rx.try_recv() {
+                    Ok(e) => return Some(e),
+                    Err(_) if Instant::now() > end => return None,
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        };
+        while !matches!(next(20_000).expect("não abriu"), Ev::Ready) {}
+        let wait_done = || while !matches!(next(15_000).expect("não terminou"), Ev::Done) {};
+        for ask in ["Conte de 1 a 50 por extenso", "Primeira linha\nsegunda linha\n\nterceira linha"] {
+            term.send(Cmd::Send(ask.into()));
+            std::thread::sleep(Duration::from_millis(900));
+            term.send(Cmd::Key("Escape".into()));
+            wait_done();
+            eprintln!("parado: {:?}", read_screen("claude", "", &crate::pty::screen(&id).unwrap()).typed);
+            term.send(Cmd::Send("/model".into()));
+            loop {
+                match next(8_000).expect("o menu não abriu") {
+                    Ev::User(t) => assert!(!t.contains("/model"), "foi como mensagem: {t}"),
+                    Ev::Menu(Some(m)) => {
+                        eprintln!("{}", m.lines.join("\n"));
+                        assert!(m.lines.iter().any(|l| l.contains("Select model")));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            term.send(Cmd::Key("Escape".into()));
+            wait_done();
+        }
+        crate::pty::close(&id);
+    }
 
     #[test]
     fn a_call_is_shown_but_is_not_a_request() {

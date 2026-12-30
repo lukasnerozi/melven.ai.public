@@ -51,7 +51,7 @@ pub struct Status {
     branch: String,
     /// já existe algum commit para comparar
     commits: bool,
-    changes: Vec<Change>,
+    changes: Arc<Vec<Change>>,
     /// a bolinha de cada arquivo e pasta da lista
     marks: HashMap<PathBuf, Kind>,
     sync: sync::Sync,
@@ -157,7 +157,7 @@ pub struct Changes {
     status: Option<Result<Status, &'static str>>,
     shown: Option<Shown>,
     /// arquivos marcados para o commit
-    picked: BTreeSet<String>,
+    picked: Arc<BTreeSet<String>>,
     message: Option<Entity<TextareaState>>,
     typing: Option<Subscription>,
     busy: bool,
@@ -261,7 +261,7 @@ fn status(root: &Path) -> Result<Status, &'static str> {
     let changes = parse(&String::from_utf8_lossy(&out.stdout));
     let marks = marks(root, &top, &changes);
     let sync = if commits { sync::read(root, &branch) } else { Default::default() };
-    Ok(Status { top, branch, commits, changes, marks, sync })
+    Ok(Status { top, branch, commits, changes: Arc::new(changes), marks, sync })
 }
 
 /// O que mais pede atenção vence, quando uma pasta tem mais de um tipo de mudança.
@@ -459,8 +459,9 @@ impl Changes {
         cx: &mut Context<MelvenApp>,
     ) -> bool {
         let mut new = self.status.as_ref() != Some(&status);
-        if let Ok(s) = &status {
-            self.picked.retain(|p| s.changes.iter().any(|c| &c.path == p));
+        if new && !self.picked.is_empty() && let Ok(s) = &status {
+            let paths: std::collections::HashSet<_> = s.changes.iter().map(|c| &c.path).collect();
+            Arc::make_mut(&mut self.picked).retain(|p| paths.contains(p));
         }
         self.status = Some(status);
         if let (Some(at), Some((change, patch, pair))) = (&mut self.shown, shown)
@@ -645,7 +646,7 @@ impl MelvenApp {
                 let Some(changes) = this.files.changes_of(&root) else { return };
                 changes.busy = false;
                 if done.is_ok() {
-                    changes.picked.retain(|p| !picked.contains(p));
+                    Arc::make_mut(&mut changes.picked).retain(|p| !picked.contains(p));
                     if field.read(cx).value().as_ref() == text {
                         field.update(cx, |f, cx| f.set_value("", window, cx));
                     }
@@ -829,12 +830,12 @@ impl MelvenApp {
             }
             Some(Ok(s)) => s,
         };
-        let rows = Arc::new(status.changes.clone());
-        let picked = Arc::new(changes.picked.clone());
+        let rows = status.changes.clone();
+        let picked = changes.picked.clone();
         let all = picked.len() == rows.len();
         let every = check("check-all", all, !picked.is_empty(), &d).on_click(cx.listener(move |this, _, _, cx| {
             let changes = &mut this.files.changes;
-            changes.picked = if all { BTreeSet::new() } else { changes.list().iter().map(|c| c.path.clone()).collect() };
+            changes.picked = Arc::new(if all { BTreeSet::new() } else { changes.list().iter().map(|c| c.path.clone()).collect() });
             changes.answer = None;
             cx.notify();
         }));
@@ -884,8 +885,9 @@ impl MelvenApp {
                                 cx.stop_propagation();
                                 let _ = mark_me.update(cx, |this, cx| {
                                     let changes = &mut this.files.changes;
-                                    if !changes.picked.remove(&path) {
-                                        changes.picked.insert(path.clone());
+                                    let picked = Arc::make_mut(&mut changes.picked);
+                                    if !picked.remove(&path) {
+                                        picked.insert(path.clone());
                                     }
                                     changes.answer = None;
                                     cx.notify();
@@ -957,6 +959,25 @@ mod tests {
     use super::{Kind, commit, git, load};
     use gpui_kit::component::diff::DiffFile;
     use std::fs;
+
+    #[test]
+    #[ignore = "mede o custo de 10 mil linhas de alterações"]
+    fn measure_changes() {
+        use std::sync::Arc;
+        use std::time::Instant;
+        let raw = (0..10000).map(|i| format!(" M src/{i}.rs\0")).collect::<String>();
+        let rows = Arc::new(super::parse(&raw));
+        let picked = Arc::new(rows.iter().map(|c| c.path.clone()).collect::<std::collections::BTreeSet<_>>());
+        let start = Instant::now();
+        for _ in 0..50 {
+            std::hint::black_box((rows.as_ref().clone(), picked.as_ref().clone()));
+        }
+        let copied = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..50 { std::hint::black_box((rows.clone(), picked.clone())); }
+        eprintln!("10000 changes and selections x 50: copied {copied:?}, shared {:?}", start.elapsed());
+        assert_eq!(rows.len(), 10000);
+    }
 
     #[test]
     fn looking_at_a_folder_runs_none_of_its_programs() {
@@ -1099,7 +1120,7 @@ mod tests {
         fs::remove_file(root.join("sai.png")).unwrap();
         fs::write(root.join("x.bin"), [0u8, 3, 2]).unwrap();
         let of = |name: &str| {
-            let change = load(root, None).0.unwrap().changes.into_iter().find(|c| c.path == name);
+            let change = load(root, None).0.unwrap().changes.iter().find(|c| c.path == name).cloned();
             load(root, change).1.unwrap()
         };
         let wide = |p: &Option<super::Picture>| p.as_ref().map(|p| (p.size.0, p.clear));
@@ -1132,7 +1153,7 @@ mod tests {
         let save = |names: &[&str], message: &str| {
             commit(&load(root, None).0.unwrap(), &names.iter().map(|n| n.to_string()).collect(), message)
         };
-        let left = || load(root, None).0.unwrap().changes.into_iter().map(|c| c.path).collect::<Vec<_>>();
+        let left = || load(root, None).0.unwrap().changes.iter().map(|c| c.path.clone()).collect::<Vec<_>>();
         for name in ["a.rs", "b.rs", "some.rs", "velho.rs", "[x]*.rs"] {
             write(name, &format!("{name}\num\ndois\ntres\n"));
         }

@@ -1,6 +1,7 @@
 //! A lateral com os workspaces e a busca, e o que aparece ao lado dela: os projetos do workspace
 //! escolhido (`projects`), o que foi usado por último em todos ou o que a busca achou.
 use super::*;
+use std::collections::HashMap;
 use crate::room::porch;
 use crate::ds::WindowCorners;
 use crate::sidebar::menu::What;
@@ -43,31 +44,90 @@ impl Used<'_> {
     }
 }
 
-/// O que foi usado por último nos projetos em `here`, com este texto no nome.
-pub(super) fn recent<'a>(here: impl Fn(&str) -> bool, store: &'a Store, rooms: impl Iterator<Item = (&'a crate::room::Den, &'a [crate::room::Pet])>, text: &str) -> Vec<Used<'a>> {
-    let used = |at, path: &str, what| {
-        let p = store.project(path)?;
-        Some(Used { at, workspace: &store.workspace(&p.workspace)?.name, project: &p.name, what })
+/// A inserção depois dos empates preserva a ordem original, com as salas antes dos chats.
+fn offer<'a>(list: &mut Vec<Used<'a>>, item: Used<'a>, limit: usize) {
+    let pos = list.partition_point(|old| !old.at.total_cmp(&item.at).is_lt());
+    if pos < limit {
+        if list.len() == limit {
+            list.pop();
+        }
+        list.insert(pos, item);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CardItems<'a> {
+    pub recent: Vec<Used<'a>>,
+    pub chats: Vec<&'a Chat>,
+    pub pets: Vec<&'a crate::room::Pet>,
+}
+
+pub(super) fn card_items<'a>(
+    store: &'a Store,
+    rooms: impl Iterator<Item = (&'a crate::room::Den, &'a [crate::room::Pet])>,
+    workspace: &'a Workspace,
+    limit: usize,
+) -> HashMap<&'a str, CardItems<'a>> {
+    let mut cards: HashMap<_, _> = store.projects.iter().filter(|p| p.workspace == workspace.id)
+        .map(|p| (p.path.as_str(), (p.name.as_str(), CardItems::default()))).collect();
+    let mut rooms = rooms.peekable();
+    let times = chat_times(store, rooms.peek().is_some());
+    for (den, pets) in rooms {
+        let Some((project, card)) = cards.get_mut(den.project.as_str()) else { continue };
+        card.pets.extend(pets);
+        if let Some(at) = room_time(&times, pets) {
+            offer(&mut card.recent, Used { at, workspace: &workspace.name, project, what: Recent::Room(den, pets) }, limit);
+        }
+    }
+    for c in store.chats.iter().filter(|c| !c.empty()) {
+        let Some((project, card)) = cards.get_mut(c.cwd.as_str()) else { continue };
+        card.chats.push(c);
+        offer(&mut card.recent, Used { at: c.updated, workspace: &workspace.name, project, what: Recent::Chat(c) }, limit);
+    }
+    cards.into_iter().map(|(path, (_, card))| (path, card)).collect()
+}
+
+fn chat_times(store: &Store, needed: bool) -> HashMap<&str, f64> {
+    if !needed {
+        return HashMap::new();
+    }
+    store.chats.iter().filter(|c| !c.empty()).map(|c| (c.id.as_str(), c.updated)).collect()
+}
+
+fn room_time(times: &HashMap<&str, f64>, pets: &[crate::room::Pet]) -> Option<f64> {
+    pets.iter().filter_map(|p| times.get(p.chat.as_str()).copied()).reduce(f64::max)
+}
+
+fn recent<'a>(store: &'a Store, rooms: impl Iterator<Item = (&'a crate::room::Den, &'a [crate::room::Pet])>, text: &str) -> Vec<Used<'a>> {
+    let limit = if text.is_empty() { RECENT } else { FOUND };
+    let mut all = Vec::with_capacity(limit);
+    let workspaces: HashMap<_, _> = store.workspaces.iter().map(|w| (w.id.as_str(), w.name.as_str())).collect();
+    let projects: HashMap<_, _> = store.projects.iter().filter_map(|p| {
+        Some((p.path.as_str(), (*workspaces.get(p.workspace.as_str())?, p.name.as_str())))
+    }).collect();
+    let mut add = |at, path: &str, what| {
+        if let Some(&(workspace, project)) = projects.get(path) {
+            offer(&mut all, Used { at, workspace, project, what }, limit);
+        }
     };
-    let chats = store
-        .chats
-        .iter()
-        .filter(|c| !c.items.is_empty() && here(&c.cwd) && has(&c.name(), text))
-        .filter_map(|c| used(c.updated, &c.cwd, Recent::Chat(c)));
-    let rooms = rooms.filter(|(den, _)| here(&den.project) && has(&den.name, text)).filter_map(|(den, pets)| {
-        let at = pets.iter().filter_map(|p| store.get(&p.chat)).filter(|c| !c.items.is_empty()).map(|c| c.updated).reduce(f64::max)?;
-        used(at, &den.project, Recent::Room(den, pets))
-    });
-    // empatada com a conversa que acabou de usar, a sala vem antes
-    let mut all: Vec<_> = rooms.chain(chats).collect();
-    all.sort_by(|a, b| b.at.total_cmp(&a.at));
-    all.truncate(if text.is_empty() { RECENT } else { FOUND });
+    let mut rooms = rooms.peekable();
+    let times = chat_times(store, rooms.peek().is_some());
+    for (den, pets) in rooms {
+        if has(&den.name, text) && let Some(at) = room_time(&times, pets) {
+            add(at, &den.project, Recent::Room(den, pets));
+        }
+    }
+    for c in &store.chats {
+        if !c.empty() && (text.is_empty() || has(&c.name(), text)) {
+            add(c.updated, &c.cwd, Recent::Chat(c));
+        }
+    }
     all
 }
 
 /// `text` já vem em minúsculas.
 fn has(name: &str, text: &str) -> bool {
-    name.to_lowercase().contains(text)
+    text.is_empty() || name.to_lowercase().contains(text)
 }
 
 /// O que a busca achou, na ordem.
@@ -82,7 +142,7 @@ impl<'a> Found<'a> {
         let mut cards = cards(store);
         cards.retain(|c| has(&c.workspace.name, text));
         let projects = store.projects.iter().filter(|p| has(&p.name, text) || has(p.path.rsplit('/').next().unwrap_or_default(), text)).collect();
-        Self { cards, projects, recent: recent(|_| true, store, rooms, text) }
+        Self { cards, projects, recent: recent(store, rooms, text) }
     }
 
     /// As linhas como estão na tela; vazia é o título de cada parte.
@@ -155,12 +215,12 @@ fn title(text: &'static str, first: bool, d: &ds::Ds) -> Div {
 }
 
 /// A página ao lado da lista.
-pub(super) fn page() -> Div {
+pub(crate) fn page() -> Div {
     div().v_flex().size_full().max_w(px(PAGE)).mx_auto().px(px(EDGE)).pt(px(34.)).pb(px(24.))
 }
 
 /// O nome grande no alto da página.
-pub(super) fn headline(text: String, d: &ds::Ds) -> Div {
+pub(crate) fn headline(text: String, d: &ds::Ds) -> Div {
     div().min_w_0().truncate().text_size(px(24.)).line_height(px(32.)).font_weight(FontWeight::MEDIUM).text_color(d.text_primary).child(text)
 }
 
@@ -172,10 +232,11 @@ impl MelvenApp {
             && self.popup == crate::Popup::None
             && self.home.form.is_none()
             && self.home.confirm.is_none()
+            && !self.overview.making()
     }
 
     /// O cursor está no campo de busca.
-    pub(super) fn searching(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn searching(&self, window: &Window, cx: &App) -> bool {
         self.home.search.as_ref().is_some_and(|(i, _)| i.read(cx).focus_handle(cx).is_focused(window))
     }
 
@@ -202,7 +263,10 @@ impl MelvenApp {
             let ids: Vec<String> = self.project_cards().iter().map(|c| project_row(&c.project.path)).collect();
             return ids.chunks(self.home.cols.get()).map(|c| c.to_vec()).collect();
         }
-        recent(|_| true, &self.store, self.room.all(), "").iter().map(|r| vec![r.id().into()]).collect()
+        if self.overview.shown {
+            return vec![];
+        }
+        recent(&self.store, self.room.all(), "").iter().map(|r| vec![r.id().into()]).collect()
     }
 
     /// Ctrl+K leva à busca; com o cursor nela, as setas andam pela lista.
@@ -280,14 +344,16 @@ impl MelvenApp {
             cx.defer_in(window, |this, window, cx| this.make_search(window, cx));
         }
         if self.store.workspaces.is_empty() {
-            return div().id("home").relative().flex_1().min_h_0().child(empty_state(cx)).into_any_element();
+            return div().id("home").relative().flex_1().min_h_0().child(welcome(self, cx)).into_any_element();
         }
         let text = self.home_text(cx);
-        let width = (f32::from(window.viewport_size().width) - SIDE).min(PAGE) - 2. * EDGE;
+        let width = (ds::inside(window).0 - SIDE).min(PAGE) - 2. * EDGE;
         let main = if !text.is_empty() {
             self.render_found(&text, cx)
         } else if self.workspace.is_some() {
             self.render_projects(width, window, cx)
+        } else if self.overview.shown {
+            self.render_overview(width, window, cx)
         } else {
             self.render_recent(cx)
         };
@@ -332,7 +398,12 @@ impl MelvenApp {
         };
         // com a busca à vista, nenhum está aberto
         let here = |id: Option<&str>| text.is_empty() && self.workspace.as_deref() == id;
-        let recent = item("home-recent".into(), here(None))
+        let overview = item("home-overview".into(), here(None) && self.overview.shown)
+            .child(icon("dash", 16., d.icon_default))
+            .child("Overview")
+            .child(ds::chip("Beta"))
+            .on_click(cx.listener(|this, _, window, cx| this.show_overview(window, cx)));
+        let recent = item("home-recent".into(), here(None) && !self.overview.shown)
             .child(icon("chat", 16., d.icon_default))
             .child("Recent")
             .on_click(cx.listener(|this, _, window, cx| this.show_home(window, cx)));
@@ -344,10 +415,28 @@ impl MelvenApp {
         // na ordem em que foram criados: a lista não muda de lugar com o uso
         let mut all: Vec<&Workspace> = self.store.workspaces.iter().collect();
         all.sort_by(|a, b| a.added.total_cmp(&b.added));
+        let mut owners = HashMap::new();
+        for p in &self.store.projects {
+            owners.entry(p.path.as_str()).or_insert(p.workspace.as_str());
+        }
+        let mut by_workspace = HashMap::<_, Vec<_>>::new();
+        for chat in &self.store.chats {
+            if let Some(&id) = owners.get(chat.cwd.as_str()) {
+                by_workspace.entry(id).or_default().push(chat);
+            }
+        }
+        let mut pets_by_workspace = HashMap::<_, Vec<_>>::new();
+        for (room, pets) in self.room.all() {
+            if let Some(&id) = owners.get(room.project.as_str()) {
+                pets_by_workspace.entry(id).or_default().extend(pets.iter());
+            }
+        }
         for (i, ws) in all.into_iter().enumerate() {
-            let inside = |path: &str| self.store.project(path).is_some_and(|p| p.workspace == ws.id);
-            let sign = self.sign_of(self.store.chats.iter().filter(|c| inside(&c.cwd)).map(|c| c.id.as_str()));
-            let pets: Vec<_> = self.guests(inside).0.into_iter().take(FACES).map(|g| g.pet).collect();
+            let chats = by_workspace.remove(ws.id.as_str()).unwrap_or_default();
+            let sign = self.sign_of(chats.iter().map(|c| c.id.as_str()));
+            let members = pets_by_workspace.remove(ws.id.as_str()).unwrap_or_default();
+            let guests = self.guests_from(chats.into_iter().filter(|c| !c.empty()), members.into_iter());
+            let pets: Vec<_> = guests.0.into_iter().take(FACES).map(|g| g.pet).collect();
             let what = What::Workspace(ws.id.clone());
             let open = self.popup == crate::Popup::SideMenu && self.side.menu.as_ref().is_some_and(|m| m.is_on(&what));
             let group = SharedString::from(format!("ws-{i}"));
@@ -389,7 +478,8 @@ impl MelvenApp {
             .window_bottom_left()
             .shadow(d.shadow_surface())
             .child(div().flex_none().h(px(32.)).mt(px(4.)).mb(px(8.)).children(search))
-            .child(recent)
+            .child(overview)
+            .child(recent.mt(px(2.)))
             .child(
                 div()
                     .h_flex()
@@ -404,12 +494,13 @@ impl MelvenApp {
                     .child(self.tip(new, "new-ws", "New workspace", ds::Side::Bottom, cx)),
             )
             .child(list)
+            .children(self.render_calling(cx))
     }
 
     /// O que foi usado por último, de todos os workspaces.
     fn render_recent(&self, cx: &mut Context<Self>) -> AnyElement {
         let d = ds(cx);
-        let used = recent(|_| true, &self.store, self.room.all(), "");
+        let used = recent(&self.store, self.room.all(), "");
         let mut items: Vec<AnyElement> = used.iter().enumerate().map(|(i, used)| self.recent_row(i, used, cx).into_any_element()).collect();
         if items.is_empty() {
             items.push(crate::sidebar::menu::note("The chats and rooms you use show up here.", &d).text_size(px(14.)).into_any_element());
@@ -496,8 +587,16 @@ impl MelvenApp {
 
     /// A frase embaixo da saudação: quem precisa de você.
     pub(super) fn news(&self, here: impl Fn(&str) -> bool) -> Option<String> {
-        let of = |sign: Sign| self.store.chats.iter().filter(|c| here(&c.cwd) && self.sign(&c.id) == Some(sign)).count();
-        news(of(Sign::Wait), of(Sign::Work), of(Sign::Done))
+        let (mut wait, mut work, mut done) = (0, 0, 0);
+        for chat in self.store.chats.iter().filter(|c| here(&c.cwd)) {
+            match self.sign(&chat.id) {
+                Some(Sign::Wait) => wait += 1,
+                Some(Sign::Work) => work += 1,
+                Some(Sign::Done) => done += 1,
+                _ => {}
+            }
+        }
+        news(wait, work, done)
     }
 
     /// Os bichinhos lado a lado, à direita; com o mouse no cartão, pulam um depois do outro.
@@ -614,6 +713,65 @@ mod tests {
         assert_eq!(lines("loja"), [vec![], id("loja"), vec![], one(&super::project_row("/loja")), vec![], one("3")]);
         assert_eq!(lines("cart"), [vec![], one("1")]);
         assert!(lines("zzz").is_empty());
+    }
+
+    #[test]
+    fn project_rows_keep_stable_ties_and_only_the_latest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path().into()).unwrap();
+        let id = store.add_workspace("ws").unwrap();
+        store.add_project(&id, "/a", "A", 1).unwrap();
+        for (id, at) in [("a", 2), ("b", 2), ("c", 1), ("d", 3)] {
+            store.chats.push(serde_json::from_value(serde_json::json!({
+                "id":id, "cwd":"/a", "updated":at, "items":[{"k":"user","t":"oi"}]
+            })).unwrap());
+        }
+        let cards = super::card_items(&store, std::iter::empty(), store.workspace(&id).unwrap(), 3);
+        let card = &cards["/a"];
+        assert_eq!(card.chats.len(), 4);
+        assert_eq!(card.recent.iter().map(|r| r.id()).collect::<Vec<_>>(), ["d", "a", "b"]);
+    }
+
+    #[test]
+    #[ignore = "mede o custo de montar os dados dos cartões com histórico sintético"]
+    fn measure_project_rows() {
+        use std::time::Instant;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path().into()).unwrap();
+        let id = store.add_workspace("ws").unwrap();
+        for i in 0..100 {
+            let path = format!("/project-{i}");
+            store.projects.push(super::Project::new(&path, &path, &id, 0.));
+        }
+        for i in 0..10000 {
+            let cwd = store.projects[i % 100].path.clone();
+            store.chats.push(crate::store::Chat {
+                id: i.to_string(), cwd, updated: ((i * 97) % 9999) as f64,
+                items: vec![crate::store::Item::User { t: "oi".into(), at: 0., voice: false, files: vec![] }].into(),
+                ..Default::default()
+            });
+        }
+        let ws = store.workspace(&id).unwrap();
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..11 {
+            let start = Instant::now();
+            let mut reference = Vec::new();
+            for project in &store.projects {
+                let mut chats: Vec<_> = store.chats.iter().filter(|c| !c.empty() && c.cwd == project.path).collect();
+                chats.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+                reference.extend(chats.into_iter().take(3).map(|c| c.id.as_str()));
+            }
+            old.push(start.elapsed());
+            let start = Instant::now();
+            let cards = super::card_items(&store, std::iter::empty(), ws, 3);
+            let rows: Vec<_> = store.projects.iter().flat_map(|p| cards[p.path.as_str()].recent.iter().map(|r| r.id())).collect();
+            new.push(start.elapsed());
+            assert_eq!(reference, rows);
+        }
+        old.sort();
+        new.sort();
+        eprintln!("100 projetos, 10 mil chats, mediana de 11 amostras: referência {:?}, agrupado {:?}", old[5], new[5]);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 #!/bin/sh
+from=$APPIMAGE
 here=$(dirname "$(readlink -f "$0")")
 # These belong to the AppImage. The agents and terminals opened by Melven must not inherit them.
 unset APPDIR APPIMAGE ARGV0 OWD
@@ -6,4 +7,6 @@ unset APPDIR APPIMAGE ARGV0 OWD
 # usr/bin has the same program, but it uses the libraries in usr/lib.
 app=$here/usr/system/bin/melven
 if ldd "$app" 2>&1 | grep -q 'not found'; then app=$here/usr/bin/melven; fi
+# Melven itself gets the path as an argument, to replace the file when there is a new version.
+if [ -n "$from" ]; then set -- "$@" "--appimage=$from"; fi
 exec "$app" "$@"

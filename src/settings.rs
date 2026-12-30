@@ -1,4 +1,4 @@
-//! Diálogo de Settings: Appearance, Agents e Browser.
+//! Diálogo de Settings: Appearance, Agents, Browser e About.
 //!
 //! Uma configuração nova é mais uma linha: `block` é o grupo (título e linha fina, sem caixa) e
 //! `option` é a linha (nome, uma frase e o controle à direita).
@@ -9,6 +9,23 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+const SOURCE: &str = "https://github.com/lukasnerozi/melven.ai.public";
+/// Quantas bibliotecas vão no app, contando as que vêm dentro das outras. `publico/licencas.py` confere.
+const LIBRARIES: usize = 611;
+/// As principais: o nome, o que cada uma faz no app e a licença. A lista toda é o `THIRD_PARTY.md`.
+const BUILT_WITH: [(&str, &str, &str); 10] = [
+    ("GPUI Kit", "Draws the whole interface", "Apache-2.0"),
+    ("Alacritty Terminal", "Runs each agent behind its chat", "Apache-2.0"),
+    ("ureq", "Prices, updates and local models", "MIT or Apache-2.0"),
+    ("Smol", "Work in the background", "MIT or Apache-2.0"),
+    ("Serde and toml", "Read and save your chats and settings", "MIT or Apache-2.0"),
+    ("image and zune-jpeg", "Photos and the browser picture", "MIT or Apache-2.0"),
+    ("flate2 and roxmltree", "Spreadsheets you attach", "MIT or Apache-2.0"),
+    ("sha2, base64 and tempfile", "Files kept whole and safe", "MIT or Apache-2.0"),
+    ("Phosphor, Material and Symbols", "Icons", "MIT"),
+    ("Adwaita Sans", "The letters you are reading", "OFL-1.1"),
+];
 
 /// Os logins do navegador do painel, na tela que os apaga.
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -24,7 +41,7 @@ pub enum Logins {
 
 #[derive(Default)]
 pub struct Settings {
-    /// 0 = Appearance, 1 = Agents, 2 = Browser
+    /// 0 = Appearance, 1 = Agents, 2 = Browser, 3 = About
     pub section: usize,
     /// a seção de antes, de onde o destaque desliza
     pub before: usize,
@@ -57,6 +74,7 @@ pub fn signed_in(agent: &str) -> bool {
         "claude" => h.join(".claude/.credentials.json").exists(),
         "codex" => h.join(".codex/auth.json").exists(),
         "gemini" => h.join(".gemini/antigravity-cli/settings.json").exists(),
+        "opencode" => installed(agent),
         _ => which("ollama"),
     }
 }
@@ -107,6 +125,7 @@ fn account(agent: &str) -> (String, String) {
             (email.unwrap_or_else(|| "Signed in".into()), plan.unwrap_or_default())
         }
         "gemini" => ("Signed in".into(), String::new()),
+        "opencode" => ("Uses your Ollama models".into(), "Optional".into()),
         _ => ("This computer".into(), "Runs locally, no limits".into()),
     }
 }
@@ -146,7 +165,7 @@ fn base64url(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Uso da conta (sessão de 5h e semana), do próprio Claude (`status`) ou, no Codex, do `limits.json` que a TUI grava.
+/// Uso da conta (sessão de 5h e semana), do próprio Claude (`status`) ou das conversas que o Codex grava (`codex_limits`).
 pub fn usage(agent: &str) -> Vec<(String, f32, String)> {
     let key = match agent {
         "claude" | "codex" => agent,
@@ -156,8 +175,8 @@ pub fn usage(agent: &str) -> Vec<(String, f32, String)> {
         let text = std::fs::read_to_string(crate::store::data_dir().join("limits.json")).ok()?;
         Some(serde_json::from_str::<serde_json::Value>(&text).ok()?[key].clone())
     };
-    // o do Claude vem dele mesmo; o arquivo antigo só serve até a primeira conversa
-    let Some(v) = (if key == "claude" { crate::status::limits() } else { None }).or_else(saved) else {
+    // vem do próprio agente; o arquivo antigo só serve até a primeira conversa
+    let Some(v) = (if key == "claude" { crate::status::limits() } else { crate::codex_limits::limits() }).or_else(saved) else {
         return vec![];
     };
     [("Session", "5h"), ("Week", "7d")]
@@ -204,6 +223,24 @@ fn day(at: u64) -> String {
     known.truncate(15);
     known.insert(0, (at, text.clone()));
     text
+}
+
+/// Onde a pessoa instala o CLI do agente.
+fn install_page(agent: &str) -> &'static str {
+    match agent {
+        "claude" => "https://code.claude.com/docs/en/setup",
+        "codex" => "https://developers.openai.com/codex/cli",
+        "gemini" => "https://antigravity.google",
+        "opencode" => "https://opencode.ai/docs",
+        _ => "https://ollama.com/download",
+    }
+}
+
+pub fn installed(agent: &str) -> bool {
+    if agent == "opencode" {
+        return crate::opencode::program().is_some();
+    }
+    which(if agent == "gemini" { "agy" } else { agent })
 }
 
 fn login_command(agent: &str) -> Option<&'static str> {
@@ -262,7 +299,7 @@ fn levels(names: Vec<String>) -> Vec<(String, String)> {
 }
 
 impl MelvenApp {
-    fn read_accounts(&mut self) {
+    pub(crate) fn read_accounts(&mut self) {
         self.settings.accounts = AGENTS.into_iter().filter(|a| signed_in(a)).map(|a| (a, account(a))).collect();
     }
 
@@ -335,6 +372,7 @@ impl MelvenApp {
         let pane = match (s.section, s.agent) {
             (0, _) => self.render_appearance(cx).into_any_element(),
             (2, _) => self.render_browser(cx).into_any_element(),
+            (3, _) => self.render_about(cx).into_any_element(),
             (_, None) => self.render_agents(cx).into_any_element(),
             (_, Some(a)) => self.render_agent_page(a, cx).into_any_element(),
         };
@@ -443,7 +481,7 @@ impl MelvenApp {
                     }
                 }))
                 .child(icon(
-                    &if on && glyph != "globe" { format!("{glyph}fill") } else { glyph.to_string() },
+                    &if on && !["globe", "info"].contains(&glyph) { format!("{glyph}fill") } else { glyph.to_string() },
                     16.,
                     if on { d.icon_active } else { d.icon_default },
                 ))
@@ -473,17 +511,6 @@ impl MelvenApp {
             .rounded_l(px(16.))
             .bg(d.surface_side)
             .child(div().absolute().right_0().top_0().bottom_0().w(px(1.)).bg(d.divider))
-            // versão do Cargo.toml: sobe a cada recurso novo
-            .child(
-                div()
-                    .absolute()
-                    .left(px(16.))
-                    .bottom(px(12.))
-                    .text_size(px(10.))
-                    .line_height(px(12.))
-                    .text_color(d.text_secondary.opacity(0.6))
-                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-            )
             .child(
                 div()
                     .ml(px(8.))
@@ -498,6 +525,7 @@ impl MelvenApp {
             .child(item(0, "Appearance", "appearance", cx))
             .child(item(1, "Agents", "agents", cx))
             .child(item(2, "Browser", "globe", cx))
+            .child(item(3, "About", "info", cx))
     }
 
     fn render_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -589,12 +617,38 @@ impl MelvenApp {
         block("Logins", true, vec![option("Signed-in sites", note, erase, &d)], &d)
     }
 
+    /// O que é o Melven, a versão e as bibliotecas que ele usa.
+    fn render_about(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = ds(cx);
+        let text = |t: &'static str| div().max_w(px(500.)).mb(px(8.)).text_size(px(14.)).line_height(px(20.)).text_color(d.text_secondary).child(t);
+        let news = button("about-news", "What's new", None, Variant::Secondary, &d).on_click(cx.listener(|this, _, _, cx| this.show_news(cx)));
+        let open = |id: &'static str, label: &'static str, url: String| button(id, label, None, Variant::Secondary, &d).on_click(move |_, _, cx| cx.open_url(&url));
+        let line = || div().mt(px(16.)).pt(px(14.)).border_t_1().border_color(d.divider);
+        let mut used: Vec<Div> = BUILT_WITH.iter().map(|(name, what, license)| option(name, what, small(license, &d), &d)).collect();
+        used.push(option(
+            "All libraries",
+            &format!("{LIBRARIES} open source libraries, counting the ones these use"),
+            open("about-all", "See the list", format!("{SOURCE}/blob/main/THIRD_PARTY.md")),
+            &d,
+        ));
+        div()
+            .v_flex()
+            .child(text("Melven brings your AI agents into one window. You talk to Claude Code, Codex, Antigravity, Ollama and OpenCode, by text or voice, and see everything they do in your projects."))
+            .child(text("It is free and open source. Your chats stay on this computer."))
+            .child(
+                line()
+                    .child(option(concat!("Version ", env!("CARGO_PKG_VERSION")), "", news, &d))
+                    .child(option("Source code", "GPL-3.0 license", open("about-source", "Open GitHub", SOURCE.into()), &d)),
+            )
+            .child(block("Built with", false, used, &d))
+    }
+
     /// O nome da página, no alto e fora da rolagem; na de um agente, com o botão de voltar.
     fn render_settings_title(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let d = ds(cx);
         let title = match self.settings.agent.filter(|_| self.settings.section == 1) {
             Some(agent) => agent_name(agent).to_string(),
-            None => ["Appearance", "Agents", "Browser"][self.settings.section.min(2)].into(),
+            None => ["Appearance", "Agents", "Browser", "About"][self.settings.section.min(3)].into(),
         };
         let back = self.settings.agent.filter(|_| self.settings.section == 1).map(|agent| {
             let back = icon_button("agent-back", "back", false, &d).ml(px(-8.)).on_click(cx.listener(|this, _, _, cx| {
@@ -616,6 +670,41 @@ impl MelvenApp {
             .text_color(d.text_strong)
             .children(back)
             .child(title)
+    }
+
+    /// O que falta para usar este agente: instalar ou entrar na conta.
+    fn agent_action(&self, agent: &'static str, d: &Ds, cx: &mut Context<Self>) -> (AnyElement, &'static str) {
+        let id = ("agent-login", agent_index(agent));
+        if !installed(agent) {
+            let go = button(id, "Install", None, Variant::Secondary, d).on_click(move |_, _, cx| cx.open_url(install_page(agent)));
+            return (go.into_any_element(), "Not installed on this computer.");
+        }
+        let Some(cmd) = login_command(agent) else { return (div().into_any_element(), "") };
+        let go = button(id, "Sign in", None, Variant::Secondary, d).on_click(cx.listener(move |this, _, _, cx| {
+            // O login dos CLIs é interativo: roda num terminal.
+            if !in_terminal(cmd) {
+                this.toasts.error(format!("Couldn't find a terminal. Open yours and run “{cmd}”."));
+                cx.notify();
+            }
+        }));
+        (go.into_any_element(), "Sign in to use it here.")
+    }
+
+    /// A lista da primeira tela: os agentes, com o que já está pronto e o que falta.
+    pub(crate) fn render_welcome_agents(&self, cx: &mut Context<Self>) -> Div {
+        let d = ds(cx);
+        let rows = AGENTS.into_iter().map(|agent| {
+            let ready = signed_in(agent) && installed(agent);
+            let (end, note) = if ready {
+                let ok = div().h_flex().items_center().gap(px(6.)).child(icon("check", 14., d.success)).child(small("Ready", &d));
+                (ok.into_any_element(), if ["ollama", "opencode"].contains(&agent) { "Runs on this computer, no account." } else { "Signed in." })
+            } else {
+                self.agent_action(agent, &d, cx)
+            };
+            option(agent_name(agent), note, end, &d).pl(px(46.)).pr(px(8.)).child(agent_mark(agent, &d).when(!ready, |s| s.opacity(0.5)))
+        });
+        let rows: Vec<_> = rows.collect();
+        div().v_flex().children(rows)
     }
 
     fn render_agents(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -644,20 +733,11 @@ impl MelvenApp {
         }
         if !locked.is_empty() {
             let rows = locked.iter().map(|&agent| {
-                let action = login_command(agent).map(|cmd| {
-                    button(("agent-login", agent_index(agent)), "Sign in", None, Variant::Secondary, &d).on_click(cx.listener(move |this, _, _, cx| {
-                        // O login dos CLIs é interativo: roda num terminal.
-                        if !in_terminal(cmd) {
-                            this.toasts.error(format!("Couldn't find a terminal. Open yours and run “{cmd}”."));
-                            cx.notify();
-                        }
-                    }))
-                });
-                let note = if action.is_some() { "Sign in to use it here." } else { "Install it to use it here." };
-                option(agent_name(agent), note, div().children(action), &d).mx(px(-8.)).pl(px(46.)).pr(px(8.)).child(agent_mark(agent, &d).opacity(0.5)).into_any_element()
+                let (action, note) = self.agent_action(agent, &d, cx);
+                option(agent_name(agent), note, action, &d).mx(px(-8.)).pl(px(46.)).pr(px(8.)).child(agent_mark(agent, &d).opacity(0.5)).into_any_element()
             });
             let rows: Vec<_> = rows.collect();
-            page = page.child(block("Not signed in", ready.is_empty(), rows, &d));
+            page = page.child(block("Not set up yet", ready.is_empty(), rows, &d));
         }
         page
     }

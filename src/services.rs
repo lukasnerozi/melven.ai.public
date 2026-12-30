@@ -42,39 +42,53 @@ struct Service {
     task: String,
     name: String,
     command: String,
-    path: PathBuf,
-    read: u64,
-    output: String,
+    wake: smol::channel::Sender<()>,
+    output: SharedString,
     /// endereço local que apareceu na saída
     url: Option<String>,
     started: Instant,
     ended: Option<(End, Instant)>,
 }
 
-impl Service {
-    /// Lê o que chegou de novo na saída.
-    fn poll(&mut self) {
-        let Ok(mut file) = std::fs::File::open(&self.path) else { return };
-        let size = file.metadata().map_or(0, |m| m.len());
-        if size < self.read {
-            // o arquivo recomeçou
-            self.read = 0;
+/// Um leitor por serviço. O cursor e o texto bruto ficam fora da interface.
+#[derive(Default)]
+struct Log {
+    read: u64,
+    output: String,
+    url: Option<String>,
+}
+
+const LOG_BYTES: u64 = 128 * 1024;
+
+impl Log {
+    fn poll(&mut self, path: &std::path::Path) -> std::io::Result<bool> {
+        let mut file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        if size == self.read {
+            return Ok(false);
+        }
+        let reset = size < self.read || size - self.read > LOG_BYTES;
+        let start = if reset { size.saturating_sub(LOG_BYTES) } else { self.read };
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = Vec::with_capacity((size - start) as usize);
+        file.take(size - start).read_to_end(&mut buf)?;
+        if reset {
             self.output.clear();
+            if size < self.read {
+                self.url = None;
+            }
         }
-        // uma saída enorme não precisa ser lida inteira
-        self.read = self.read.max(size.saturating_sub(128 * 1024));
-        let mut buf = vec![];
-        if file.seek(SeekFrom::Start(self.read)).and_then(|_| file.read_to_end(&mut buf)).is_err() || buf.is_empty() {
-            return;
-        }
-        self.read += buf.len() as u64;
+        self.read = start + buf.len() as u64;
         self.output.push_str(&crate::term::no_colors(&String::from_utf8_lossy(&buf)));
         self.output = last_lines(&self.output);
         if self.url.is_none() {
             self.url = address(&self.output);
         }
+        Ok(true)
     }
+}
 
+impl Service {
     fn leaving(&self) -> bool {
         self.ended.is_some_and(|(_, at)| at.elapsed() > STAY)
     }
@@ -104,11 +118,12 @@ impl Services {
     /// O agente fechou: o que ele tinha deixado rodando parou junto.
     pub fn closed(&mut self, chat: &str) {
         for s in self.chats.get_mut(chat).into_iter().flatten() {
+            s.wake.close();
             s.ended.get_or_insert((End::Stopped, Instant::now()));
         }
     }
 
-    fn apply(&mut self, chat: &str, task: Task) {
+    fn apply(&mut self, chat: &str, task: Task) -> Option<(PathBuf, smol::channel::Receiver<()>, String)> {
         match task {
             Task::Asked(id, command) => {
                 self.asked.push((id, command));
@@ -119,33 +134,34 @@ impl Services {
             Task::On(asked, task, path) => {
                 let list = self.chats.entry(chat.into()).or_default();
                 if list.iter().any(|s| s.task == task) {
-                    return;
+                    return None;
                 }
                 let command = match self.asked.iter().position(|(id, _)| *id == asked) {
                     Some(i) => self.asked.remove(i).1,
                     None => String::new(),
                 };
-                let mut service = Service {
-                    task,
+                let (wake, rx) = smol::channel::bounded(1);
+                let started = Instant::now();
+                list.push(Service {
+                    task: task.clone(),
                     name: name(&command),
                     command: command.split_whitespace().collect::<Vec<_>>().join(" "),
-                    path,
-                    read: 0,
-                    output: String::new(),
+                    wake,
+                    output: SharedString::default(),
                     url: None,
-                    started: Instant::now(),
+                    started,
                     ended: None,
-                };
-                service.poll();
-                list.push(service);
+                });
+                return Some((path, rx, task));
             }
             Task::Off(task, end) => {
                 if let Some(s) = self.chats.get_mut(chat).and_then(|l| l.iter_mut().find(|s| s.task == task)) {
-                    s.poll();
+                    s.wake.close();
                     s.ended.get_or_insert((end, Instant::now()));
                 }
             }
         }
+        None
     }
 
     /// Mantém a saída aberta no fim, a não ser que a pessoa tenha subido.
@@ -164,7 +180,7 @@ impl Services {
         for (chat, list) in &mut self.chats {
             let open = self.open.get(chat);
             for s in list.iter_mut().filter(|s| s.ended.is_none()) {
-                s.poll();
+                let _ = s.wake.try_send(());
             }
             // com a saída aberta, o resultado espera a pessoa terminar de ler
             for s in list.iter_mut().filter(|s| open == Some(&s.task)) {
@@ -204,9 +220,12 @@ fn name(command: &str) -> String {
 
 /// As últimas linhas, com o que `\r` reescreveu já resolvido (barras de progresso).
 fn last_lines(s: &str) -> String {
-    let lines: Vec<&str> =
-        s.split('\n').map(|l| l.trim_end_matches('\r')).map(|l| l.rsplit('\r').next().unwrap_or(l)).collect();
-    lines[lines.len().saturating_sub(LINES)..].join("\n")
+    // Uma linha sem quebra também precisa de limite. Não corta um caractere UTF-8.
+    let start = s.ceil_char_boundary(s.len().saturating_sub(LOG_BYTES as usize));
+    let mut lines: Vec<_> = s[start..].rsplit('\n').take(LINES)
+        .map(|l| l.trim_end_matches('\r').rsplit('\r').next().unwrap_or_default()).collect();
+    lines.reverse();
+    lines.join("\n")
 }
 
 /// O primeiro endereço deste computador na saída, pronto para o navegador.
@@ -253,7 +272,40 @@ impl MelvenApp {
                 self.fx.smooth(&format!("svctab-{id}"), false, 260);
             }
         }
-        self.services.apply(chat, task);
+        if let Some((mut path, rx, id)) = self.services.apply(chat, task) {
+            let chat = chat.to_owned();
+            cx.spawn(async move |this, cx| {
+                let mut log = Log::default();
+                loop {
+                    // Fechar o canal pede uma última leitura, inclusive se outra estiver em curso.
+                    let last = rx.is_closed();
+                    let (next, update) = smol::unblock(move || {
+                        let update = log.poll(&path).unwrap_or(false).then(|| {
+                            (SharedString::from(log.output.trim_end().to_owned()), log.url.clone())
+                        });
+                        ((log, path), update)
+                    }).await;
+                    (log, path) = next;
+                    if let Some((text, url)) = update {
+                        let applied = this.update(cx, |me, cx| {
+                            let list = me.services.chats.get_mut(&chat)?;
+                            let service = list.iter_mut().find(|s| s.task == id)?;
+                            service.output = text;
+                            service.url = url;
+                            cx.notify();
+                            Some(())
+                        });
+                        if !matches!(applied, Ok(Some(()))) {
+                            break;
+                        }
+                    }
+                    if last {
+                        break;
+                    }
+                    let _ = rx.recv().await;
+                }
+            }).detach();
+        }
         cx.notify();
         if !started || std::mem::replace(&mut self.services.ticking, true) {
             return;
@@ -366,7 +418,7 @@ impl MelvenApp {
     fn render_output(&self, s: &Service, cx: &mut Context<Self>) -> AnyElement {
         let d = ds(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let text = s.output.trim_end();
+        let text = &s.output;
         self.services.keep_at_end();
         let here = s.url.clone().filter(|_| s.ended.is_none()).map(|url| {
             ds::button("service-here", "Preview", None, ds::Variant::Quiet, &d)
@@ -417,7 +469,7 @@ impl MelvenApp {
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(if text.is_empty() { d.text_secondary } else { d.text_primary })
-                    .child(if text.is_empty() { "No output yet".to_string() } else { text.to_string() }),
+                    .child(if text.is_empty() { SharedString::from("No output yet") } else { text.clone() }),
             )
             .into_any_element()
     }
@@ -469,6 +521,24 @@ mod tests {
         assert!(!s.running("c"));
         assert_eq!(s.chats["c"][0].ended.unwrap().0, End::Failed);
         assert!(s.tick(), "o resultado ainda fica um tempo à vista");
+    }
+
+    #[test]
+    fn log_reads_deltas_and_handles_truncation() {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let mut log = super::Log::default();
+        writeln!(f, "localhost:3000").unwrap();
+        assert!(log.poll(f.path()).unwrap());
+        assert!(!log.poll(f.path()).unwrap());
+        write!(f, "ok").unwrap();
+        assert!(log.poll(f.path()).unwrap());
+        assert_eq!(log.output, "localhost:3000\nok");
+        assert!(log.url.is_some());
+        std::fs::write(f.path(), "").unwrap();
+        assert!(log.poll(f.path()).unwrap());
+        assert!(log.output.is_empty() && log.url.is_none());
+        assert!(last_lines(&"界".repeat(50000)).len() <= super::LOG_BYTES as usize);
     }
 
     #[test]

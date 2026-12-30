@@ -578,7 +578,7 @@ impl MelvenApp {
         }
         let name = self.store.workspace(&id).map_or("", |w| &w.name);
         let done = if new { "created" } else { "saved" };
-        self.toast(crate::toast::Kind::Success, format!("“{name}” {done}"), None, cx);
+        self.toast(crate::toast::Kind::Success, format!("“{}” {done}", ds::cut(name, 40)), None, cx);
         Ok(())
     }
 
@@ -601,7 +601,7 @@ impl MelvenApp {
         // continua onde estava
         self.close_form();
         self.focus.focus(window, cx);
-        let name = self.store.project(path).map_or("", |p| &p.name);
+        let name = self.store.project(path).map_or(String::new(), |p| ds::cut(&p.name, 40));
         self.toast(crate::toast::Kind::Success, format!("“{name}” saved"), None, cx);
         Ok(())
     }
@@ -611,8 +611,8 @@ impl MelvenApp {
         let path = resolve_folder(&form.path.read(cx).value())?;
         // uma pasta é de um projeto só: as conversas dela ficam num lugar
         if let Some(p) = self.store.project(&path) {
-            let place = self.store.workspace(&p.workspace).map_or("", |w| &w.name);
-            return Err(format!("This folder is already the project “{}”, in {place}", p.name));
+            let place = self.store.workspace(&p.workspace).map_or(String::new(), |w| ds::cut(&w.name, 40));
+            return Err(format!("This folder is already the project “{}”, in {place}", ds::cut(&p.name, 40)));
         }
         let art = form.art;
         self.store.add_project(workspace, &path, name, art).map_err(|e| format!("Couldn't save the project. {e}"))?;
@@ -625,7 +625,7 @@ impl MelvenApp {
         } else {
             self.open_project(&path, window, cx);
         }
-        let name = self.store.project(&path).map_or("", |p| &p.name);
+        let name = self.store.project(&path).map_or(String::new(), |p| ds::cut(&p.name, 40));
         self.toast(crate::toast::Kind::Success, format!("“{name}” created"), None, cx);
         if let Err(e) = photo {
             self.toasts.error(format!("Couldn't save the image. {e}"));

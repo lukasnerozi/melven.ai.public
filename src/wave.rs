@@ -163,8 +163,44 @@ impl Render for Wave {
     }
 }
 
+/// Um pedaço das ondas, para onde elas não cabem inteiras.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Part {
+    /// verdes, para o aviso
+    Wide,
+    Clock,
+    /// poucas e baixas
+    Few,
+}
+
+pub struct Slice(Entity<Wave>, Part);
+
+impl Slice {
+    pub fn new(wave: Entity<Wave>, part: Part, cx: &mut Context<Self>) -> Self {
+        cx.observe(&wave, |_, _, cx| cx.notify()).detach();
+        Self(wave, part)
+    }
+}
+
+impl Render for Slice {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = ds(cx);
+        let w = self.0.read(cx);
+        if self.1 == Part::Clock {
+            return div().flex_none().text_size(px(12.)).line_height(px(16.)).text_color(d.text_secondary).child(clock(w.secs));
+        }
+        let (n, k, high, thick, color) = if self.1 == Part::Few { (5, 0.6, 10., 2., d.text_primary) } else { (9, 1.4, 28., 3., d.success) };
+        // a do aviso é um desenho: não murcha no silêncio
+        let level = if self.1 == Part::Wide { w.level.max(0.8) } else { w.level };
+        let t = w.born.elapsed().as_secs_f32();
+        div().flex().flex_none().items_center().gap(px(thick)).h(px(high)).children(
+            BARS[..n].iter().map(|(tall, phase)| div().flex_none().w(px(thick)).h(px(tall * k * scale(level, *phase, t))).rounded(px(thick / 2.)).bg(color)),
+        )
+    }
+}
+
 impl MelvenApp {
-    /// Enquanto houver ligação, as ondas seguem a do chat aberto.
+    /// Enquanto houver ligação, as ondas seguem a do chat aberto, e as do cartão a que não está à vista (`calling`).
     pub fn mind_wave(&mut self, cx: &mut Context<Self>) {
         let wave = self.wave.clone();
         if wave.update(cx, |w, _| std::mem::replace(&mut w.running, true)) {
@@ -178,17 +214,19 @@ impl MelvenApp {
                         let since = me.call_since.get(id).copied().unwrap_or_else(Instant::now);
                         (me.calls.get(id).copied().unwrap_or_default(), since)
                     });
+                    let away = me.carded_call();
+                    // cada microfone é medido por um só: fora da vista, é o cartão
+                    let call = call.filter(|_| me.in_sight());
                     let more = !me.voices.is_empty();
                     me.wave.update(cx, |w, cx| {
                         w.step(call, cx);
                         w.running = more;
                     });
-                    more
+                    me.calling.wave.clone().update(cx, |w, cx| w.step(away, cx));
+                    more.then_some(if call.is_some() || away.is_some() { STEP } else { Duration::from_millis(200) })
                 });
-                if !more.unwrap_or(false) {
-                    break;
-                }
-                smol::Timer::after(STEP).await;
+                let Ok(Some(delay)) = more else { break };
+                smol::Timer::after(delay).await;
             }
         })
         .detach();
@@ -198,15 +236,7 @@ impl MelvenApp {
     pub fn mute(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.current.clone() else { return };
         let open = !self.calls.get(&id).is_some_and(|c| c.mic);
-        for (other, term) in &self.terms {
-            if *other == id {
-                term.send(crate::term::Cmd::Mute(!open));
-            } else if open && self.calls.get(other).is_some_and(|c| c.mic) {
-                // só um microfone aberto por vez
-                term.send(crate::term::Cmd::Mute(true));
-            }
-        }
-        cx.notify();
+        self.set_mic(&id, open, cx);
     }
 }
 
@@ -225,6 +255,14 @@ mod tests {
         assert!(loudness(&tone(0.05)) > 0.3 && loudness(&tone(0.05)) < loudness(&tone(0.3)));
         assert!(BARS.iter().all(|(_, p)| scale(0., *p, 3.) == REST));
         assert!((0..200).all(|i| (REST..=1.).contains(&scale(1., 0.3, i as f32 * 0.05))));
+    }
+
+    #[test]
+    fn closing_meter_reaps_its_process_without_opening_audio() {
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        drop(super::Meter { child, level: Default::default() });
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]

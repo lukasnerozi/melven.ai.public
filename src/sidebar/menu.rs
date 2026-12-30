@@ -15,6 +15,8 @@ pub enum What {
     Project(String),
     Room(String),
     Chat(String),
+    /// um cartão do Overview
+    Card(String),
 }
 
 #[derive(Clone)]
@@ -162,6 +164,18 @@ impl MelvenApp {
                     this.request_remove(Gone::Project(p4.clone()), window, cx)
                 }, cx));
             }
+            What::Card(id) => {
+                let [c1, c2, c3, c4, c5] = std::array::from_fn(|_| id.clone());
+                let (back, on) = self.card_room(id);
+                let table = self.card_title(id).is_some_and(|c| !c.recipe.tables.is_empty());
+                list = list
+                    .child(self.side_item("card-edit", "edit", "Edit card", move |this, window, cx| this.edit_card(&c1, false, window, cx), cx))
+                    .when(table, |s| s.child(self.side_item("card-type", "sliders", "Edit values", move |this, window, cx| this.edit_card(&c2, true, window, cx), cx)))
+                    .when(back, |s| s.child(self.side_item("card-back", "back", "Move back", move |this, _, cx| this.move_card(&c3, -1, cx), cx)))
+                    .when(on, |s| s.child(self.side_item("card-on", "arrow", "Move forward", move |this, _, cx| this.move_card(&c4, 1, cx), cx)))
+                    .child(rule(&d))
+                    .child(self.side_item("card-delete", "trash", "Delete", move |this, _, cx| this.delete_card(&c5, cx), cx));
+            }
             What::Room(id) => {
                 let id = id.clone();
                 list = list.child(rename).child(rule(&d)).child(self.side_item("side-delete", "trash", "Delete", move |this, window, cx| {
@@ -169,9 +183,9 @@ impl MelvenApp {
                 }, cx));
             }
             What::Chat(id) => {
-                let chat = self.store.get(id)?;
+                let chat = self.store.head(id)?;
                 // uma conversa que ainda não começou não tem o que levar para uma sala
-                if chat.picked || !chat.items.is_empty() {
+                if chat.picked || !chat.empty() {
                     list = list.child(self.side_more("side-to-room", "pets", "Add to room", menu.sub, cx));
                 }
                 if menu.sub {
@@ -211,7 +225,7 @@ impl MelvenApp {
     }
 
     fn move_project(&mut self, path: &str, to: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let name = |this: &Self| this.store.project(path).map_or(String::new(), |p| p.name.clone());
+        let name = |this: &Self| this.store.project(path).map_or(String::new(), |p| crate::ds::cut(&p.name, 40));
         if let Err(e) = self.store.move_project(path, to) {
             self.toasts.error(format!("Couldn't move the project. {e}"));
             return cx.notify();
@@ -227,7 +241,7 @@ impl MelvenApp {
         {
             self.open_project(&main, window, cx);
         }
-        let place = self.store.workspace(to).map_or("", |w| &w.name);
+        let place = self.store.workspace(to).map_or(String::new(), |w| crate::ds::cut(&w.name, 40));
         self.toast(Note::Success, format!("“{}” moved to {place}", name(self)), None, cx);
     }
 
@@ -240,9 +254,9 @@ impl MelvenApp {
     fn start_rename(&mut self, what: What, window: &mut Window, cx: &mut Context<Self>) {
         let (now, hint) = match &what {
             // têm um diálogo próprio
-            What::Workspace(_) | What::Project(_) => return,
+            What::Workspace(_) | What::Project(_) | What::Card(_) => return,
             What::Room(r) => (self.room.get(r).map(|(d, _)| d.name.clone()), "Room".to_string()),
-            What::Chat(c) => (self.store.get(c).map(|c| c.title.clone()), self.store.get(c).map_or("Chat", |c| agent_name(&c.agent)).into()),
+            What::Chat(c) => (self.store.head(c).map(|c| c.title.clone()), self.store.head(c).map_or("Chat", |c| agent_name(&c.agent)).into()),
         };
         let name = cx.new(|cx| InputState::new(window, cx).default_value(now.unwrap_or_default()).placeholder(hint));
         let typing = cx.subscribe_in(&name, window, |this, _, e: &InputEvent, window, cx| {
@@ -268,7 +282,7 @@ impl MelvenApp {
             return cx.notify();
         }
         match what {
-            What::Workspace(_) | What::Project(_) => {}
+            What::Workspace(_) | What::Project(_) | What::Card(_) => {}
             What::Room(r) => self.rename_room(&r, &name),
             What::Chat(c) => {
                 if let Some(c) = self.store.get_mut(&c) {

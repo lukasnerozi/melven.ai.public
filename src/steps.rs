@@ -50,6 +50,16 @@ pub fn time(secs: u64) -> String {
     if secs < 60 { format!("{secs}s") } else { format!("{}m {}s", secs / 60, secs % 60) }
 }
 
+/// O que o agente está fazendo, com o brilho que passa pelas letras.
+pub fn shimmer(id: impl Into<ElementId>, text: impl Into<SharedString>, d: &crate::ds::Ds) -> AnyElement {
+    ShimmerText::new(text.into())
+        .id(id)
+        .duration(std::time::Duration::from_millis(1800))
+        .highlight_color(if d.dark { d.text_strong } else { d.neutral_300 })
+        .truncate()
+        .into_any_element()
+}
+
 fn summary(actions: usize, took: f64) -> String {
     let steps = format!("{actions} {}", if actions == 1 { "step" } else { "steps" });
     if took > 0. { format!("Worked for {} · {steps}", time(took.round().max(1.) as u64)) } else { steps }
@@ -85,12 +95,7 @@ impl MelvenApp {
                 .child(if r.status == "Waiting for you" {
                     div().truncate().child(r.status.clone()).into_any_element()
                 } else {
-                    ShimmerText::new(r.status.clone())
-                        .id(("shimmer", i))
-                        .duration(std::time::Duration::from_millis(1800))
-                        .highlight_color(if d.dark { d.text_strong } else { d.neutral_300 })
-                        .truncate()
-                        .into_any_element()
+                    shimmer(("shimmer", i), r.status.clone(), &d)
                 })
                 .child(div().flex_none().child(format!(" · {}", time(r.started.elapsed().as_secs())))),
             None => {

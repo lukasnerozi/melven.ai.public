@@ -370,6 +370,11 @@ impl Held {
             if let Some((user, t)) = start.or_else(|| l.strip_prefix("Claude (voice):").map(|t| (false, t))) {
                 out.push((user, t.trim().into()));
                 open = true;
+            } else if open && n > 0 && lines[n - 1].chars().count() >= wide && l.starts_with(' ') && !l[1..].starts_with(char::is_whitespace) && l.len() > 1 {
+                // a linha de cima encheu a tela até a beira, e o espaço entre as palavras caiu nesta
+                if let Some((_, t)) = out.last_mut() {
+                    join(t, lines[n - 1], l.trim(), wide);
+                }
             } else if l.trim().is_empty() || l.starts_with(char::is_whitespace) || l.starts_with("────") {
                 open = false;
             } else if let Some((_, t)) = out.last_mut().filter(|_| open) {
@@ -426,6 +431,18 @@ mod tests {
         assert_eq!(held(&mut h, cut, true).len(), 1);
         assert_eq!(format!("{:?}", h.settle(Ev::Talk(false, whole.into())).unwrap()), grown);
         assert!(held(&mut h, &format!("{cut}\n\nUser (voice): Tá."), true).iter().all(|e| e.contains("Tá.")));
+    }
+
+    #[test]
+    fn a_row_that_fills_the_screen_does_not_end_the_line() {
+        let full = "contador. Um CLT equivalente costuma ficar em torno de 30 a 40% a menos do que o";
+        assert_eq!(full.chars().count(), 80);
+        let screen = format!("Claude (voice): Depende do que você compara, e você ainda paga imposto e\n{full}\n PJ pra render igual.\n\n✻ Working…");
+        let said = format!("Depende do que você compara, e você ainda paga imposto e {full} PJ pra render igual.");
+        assert_eq!(held(&mut Held::default(), &screen, true), [format!("Talk(false, {said:?})")]);
+        // um aviso recuado embaixo de uma linha cheia continua fora
+        let screen = format!("Claude (voice): Depende\n{full}\n   ~106k uncached");
+        assert_eq!(held(&mut Held::default(), &screen, true), [format!("Talk(false, {:?})", format!("Depende {full}"))]);
     }
 
     #[test]

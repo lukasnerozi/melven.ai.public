@@ -1,0 +1,50 @@
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5 · Claude Pro
+ ▝▝   ▝▝   ~/projeto
+
+
+❯ Use a ferramenta AskUserQuestion agora, sem mais nada: pergunte qual cor
+  prefiro, com 3 opcoes e descricoes
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · Cor
+
+  Qual cor você prefere?
+  ❯ 1. Azul
+       Tom frio e calmo, associado a confiança e estabilidade.
+    2. Verde
+       Tom natural e fresco, associado a crescimento e equilíbrio.
+    3. Vermelho
+       Tom quente e intenso, associado a energia e destaque.
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

@@ -88,6 +88,8 @@ struct Opened {
     view: View,
     focus: FocusHandle,
     markdown: bool,
+    /// criado agora aqui: abre já com o cursor, para escrever
+    fresh: bool,
     mode: Mode,
     /// HTML, SVG ou um endereço: o Preview é a página viva
     page: bool,
@@ -310,7 +312,13 @@ fn list(dir: &Path, all: bool) -> Vec<Entry> {
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
-            (name != ".git" && (all || !name.starts_with('.'))).then(|| Entry { dir: path.is_dir(), path, name })
+            (name != ".git" && (all || !name.starts_with('.'))).then(|| {
+                let dir = match e.file_type() {
+                    Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                    _ => path.is_dir(),
+                };
+                Entry { dir, path, name }
+            })
         })
         .collect();
     out.sort_by_cached_key(|e| (!e.dir, e.name.to_lowercase()));
@@ -478,6 +486,7 @@ impl Opened {
             view: View::Loading,
             focus: cx.focus_handle(),
             markdown: false,
+            fresh: false,
             mode: Mode::Read,
             page: false,
             web: None,
@@ -601,11 +610,26 @@ impl Files {
     fn rows(&self, fx: &ds::Fx) -> (Vec<Row>, f32) {
         fn walk(files: &Files, fx: &ds::Fx, dir: &Path, level: usize, top: f32, out: &mut Vec<Row>) -> f32 {
             let mut y = top;
+            // o arquivo que está sendo criado: no alto da pasta, ou logo abaixo do que recebeu o clique
+            let new = files.acts.naming.as_ref().and_then(|n| n.making.as_ref().map(|after| (&n.path, after)));
+            let new = new.filter(|(path, _)| path.parent() == Some(dir));
+            let blank = |y: f32, out: &mut Vec<Row>| {
+                let Some((path, _)) = new else { return 0. };
+                let entry = Entry { path: path.clone(), name: String::new(), dir: false };
+                out.push(Row { entry, head: false, level, turn: 0., y, h: ROW, alpha: 1. });
+                ROW
+            };
+            if new.is_some_and(|(_, after)| after.is_none()) {
+                y += blank(y, out);
+            }
             for e in files.children.get(dir).into_iter().flatten() {
                 let at = out.len();
                 out.push(Row { entry: e.clone(), head: false, level, turn: 0., y, h: ROW, alpha: 1. });
                 y += ROW;
                 if !e.dir {
+                    if new.is_some_and(|(_, after)| after.as_ref() == Some(&e.path)) {
+                        y += blank(y, out);
+                    }
                     continue;
                 }
                 // a mesma animação dos grupos de chats da sidebar
@@ -971,6 +995,11 @@ impl MelvenApp {
                             });
                             let Some(o) = this.files.get(&path) else { return };
                             o.typing = Some(typing);
+                            // acabou de ser criado: já dá para escrever
+                            if std::mem::take(&mut o.fresh) {
+                                o.mode = Mode::Edit;
+                                state.update(cx, |s, cx| s.focus(window, cx));
+                            }
                             o.view = View::Text(state);
                         }
                     }
@@ -1129,6 +1158,7 @@ impl MelvenApp {
 
     /// Fechar o app: com algo não salvo, pergunta antes. Devolve se pode fechar já.
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        self.no_restart();
         self.files.ask = Some(match self.files.unsaved() {
             0 => match self.shells_busy(cx) {
                 busy if busy.is_empty() => return true,
@@ -2050,6 +2080,32 @@ mod tests {
     use super::{CHAT, Content, FILE_MIN, Files, MIN, file_height, fit, indent, list, read, write};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn directory_links_are_followed_and_broken_links_are_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        fs::create_dir(base.join("src")).unwrap();
+        std::os::unix::fs::symlink("src", base.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing", base.join("broken")).unwrap();
+        let entries = list(base, false);
+        assert_eq!(entries.iter().map(|e| (e.name.as_str(), e.dir)).collect::<Vec<_>>(),
+            [("link", true), ("src", true), ("broken", false)]);
+    }
+
+    #[test]
+    #[ignore = "cria 10 mil arquivos temporários para medir a listagem"]
+    fn measure_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for n in 0..10000 { fs::File::create(dir.join(format!("{n}.txt"))).unwrap(); }
+        std::os::unix::fs::symlink(".", dir.join("link")).unwrap();
+        let start = std::time::Instant::now();
+        let entries = list(dir, true);
+        assert_eq!(entries.len(), 10001);
+        assert!(entries[0].dir);
+        eprintln!("list 10000 files + symlink {:?}", start.elapsed());
+    }
 
     #[test]
     fn folders_come_first_and_hidden_files_stay_out() {

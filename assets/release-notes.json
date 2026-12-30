@@ -1,0 +1,82 @@
+[
+  {
+    "version": "0.88.9",
+    "date": "2026-12-29",
+    "title": "Generative UI: ask, and it appears",
+    "text": "Say what you want to see and an agent builds the card on your Overview, from a spreadsheet, live prices or your own numbers. To change it, just ask again. It is in beta, so it may still change.",
+    "photo": "card",
+    "alt": "Generative UI, over the Overview page with cards for agent usage, the dollar, expenses and a goal",
+    "more": [
+      {
+        "title": "A page that is only yours",
+        "text": "Charts, goals, lists and prices, side by side. Every card follows the look of Melven, in light and dark.",
+        "video": "generative-ui",
+        "alt": "A short film: a question about the dollar becomes a card, and more cards join it on the Overview page"
+      },
+      {
+        "title": "One call, the whole room",
+        "text": "Leave the chat and keep talking. The sidebar shows who is on the call, and each agent has its own microphone, so you choose who hears you.",
+        "photo": "call-room",
+        "alt": "A room on a call, a microphone for each agent in the sidebar, and the Voice connected card with Mute and Leave"
+      }
+    ],
+    "new": [
+      "One call for the whole room, with a microphone for each agent",
+      "Create a file from the file list: right-click and choose New file",
+      "Melven tells you when there is a new version",
+      "Settings has an About page, with the libraries Melven uses",
+      "OpenCode works like the other agents",
+      "Start a voice conversation from the message box",
+      "Bring another agent into your call, or leave and start a new one",
+      "The picker shows only the agents installed on this computer",
+      "Jump to the latest message with one click"
+    ],
+    "fixed": [
+      "Long chats open and scroll without shaking or slowing down",
+      "Long spoken answers no longer stop halfway",
+      "Muting or ending a call no longer closes the chat",
+      "The working icon spins again",
+      "Pages in the browser panel no longer open blank"
+    ]
+  },
+  {
+    "version": "0.69.1",
+    "date": "2026-12-28",
+    "title": "Hidden files, when you want them",
+    "text": "Right-click the file list to show files that start with a dot, like .env. The choice stays for every project.",
+    "photo": "hidden-files",
+    "alt": "The file list with .env and other hidden files, and the menu that shows them",
+    "new": [
+      "Show hidden files in every project",
+      "Chats that start by voice get a real title"
+    ],
+    "fixed": [
+      "Spoken answers no longer show up cut",
+      "Chats no longer flash when you open them or come back to the window"
+    ]
+  },
+  {
+    "version": "0.68.1",
+    "date": "2026-12-27",
+    "title": "A small fix",
+    "text": "",
+    "new": [],
+    "fixed": [
+      "The shadow of the title bar stays whole behind the chat title"
+    ]
+  },
+  {
+    "version": "0.68.0",
+    "date": "2026-12-27",
+    "title": "Melven is here",
+    "text": "The first public version: Claude, Antigravity, Codex and Ollama in one desktop app, free and open source.",
+    "photo": "home",
+    "alt": "The projects of a workspace in Melven",
+    "new": [
+      "Rooms with up to five agents, to type or talk",
+      "Files, changes, browser and terminal next to the chat",
+      "Workspaces and projects, in light and dark"
+    ],
+    "fixed": []
+  }
+]

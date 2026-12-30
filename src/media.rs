@@ -2,13 +2,14 @@
 use crate::MelvenApp;
 use crate::ds::ds;
 use gpui_kit::component::StyledExt;
-use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 const MAX: usize = 6;
 /// Maior lado guardado na memória e a largura máxima na tela.
@@ -17,10 +18,19 @@ const WIDE: f32 = 610.;
 
 /// Texto em markdown sem buscar imagens da internet: no lugar delas fica a descrição.
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &App) -> TextView {
+    dress(TextView::markdown(id, text), cx)
+}
+
+/// Como `markdown`, com o texto já preparado guardado por quem chama: sair da tela não o perde.
+pub fn kept(state: &Entity<TextViewState>, cx: &App) -> TextView {
+    dress(TextView::new(state), cx)
+}
+
+fn dress(view: TextView, cx: &App) -> TextView {
     let d = ds(cx);
     // tabela como os cartões do design system: só linhas horizontais, cabeçalho pequeno
     let style = TextViewStyle {
-        table: StyleRefinement::default().bg(d.surface).rounded(px(12.)).border_color(d.meter_track),
+        table: StyleRefinement::default().bg(d.surface).rounded(px(12.)).border_color(d.hairline()),
         table_head: StyleRefinement::default()
             .bg(d.surface_muted.opacity(0.6))
             .text_color(d.text_secondary)
@@ -30,8 +40,7 @@ pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &Ap
         code_block: StyleRefinement::default().overflow_hidden(),
         ..Default::default()
     };
-    TextView::markdown(id, text)
-        .selectable(true)
+    view.selectable(true)
         .style(style)
         .on_link_click(open_link)
         .image_source(|_| {
@@ -185,11 +194,81 @@ pub fn without_pictures(text: String, cwd: &str) -> String {
     out + rest
 }
 
+/// O texto cita imagens do computador? Vale depois de `render_media`, que as procura.
+pub fn cites(text: &str, cwd: &str) -> bool {
+    let found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    found.get(&(PathBuf::from(cwd), text.to_string())).is_some_and(|l| !l.is_empty())
+}
+
 type Loaded = Option<(Arc<Image>, (f32, f32))>;
 /// texto e pasta -> imagens citadas; caminho -> imagem (`None` = carregando ou ilegível)
 type Found = HashMap<(PathBuf, String), Vec<PathBuf>>;
 static FOUND: LazyLock<Mutex<Found>> = LazyLock::new(Default::default);
 static LOADED: LazyLock<Mutex<HashMap<PathBuf, Loaded>>> = LazyLock::new(Default::default);
+
+/// Memória das imagens já abertas (sem compactação) que o GPUI guarda para desenhar.
+const OPEN_BYTES: usize = 64 * 1024 * 1024;
+
+/// As imagens abertas e quando cada uma foi desenhada. Ao passar do limite saem as mais antigas; o PNG
+/// fica, então a imagem volta sem reler o arquivo, que pode nem existir mais.
+#[derive(Default)]
+struct Open {
+    all: HashMap<PathBuf, (Arc<Image>, usize, Instant)>,
+    /// já há uma limpeza marcada
+    waiting: bool,
+}
+static OPEN: LazyLock<Mutex<Open>> = LazyLock::new(Default::default);
+
+impl Open {
+    fn bytes(&self) -> usize {
+        self.all.values().map(|v| v.1).sum()
+    }
+
+    /// Uma imagem vai ser desenhada. Diz se é hora de marcar uma limpeza.
+    fn touch(&mut self, path: &Path, image: &Arc<Image>, bytes: usize, now: Instant, limit: usize) -> bool {
+        let new = self.all.insert(path.into(), (image.clone(), bytes, now)).is_none();
+        new && !self.waiting && self.bytes() > limit && {
+            self.waiting = true;
+            true
+        }
+    }
+
+    /// Tira as mais antigas, desenhadas antes de `since`, até caber no limite.
+    fn trim(&mut self, since: Instant, limit: usize) -> Vec<Arc<Image>> {
+        self.waiting = false;
+        let mut old: Vec<_> = self.all.iter().filter(|(_, v)| v.2 < since).map(|(p, v)| (v.2, p.clone())).collect();
+        old.sort();
+        let (mut bytes, mut out) = (self.bytes(), vec![]);
+        for (_, path) in old {
+            if bytes <= limit {
+                break;
+            }
+            if let Some((image, size, _)) = self.all.remove(&path) {
+                bytes -= size;
+                out.push(image);
+            }
+        }
+        out
+    }
+}
+
+/// Anota o uso de uma imagem e, passando do limite, solta as que saíram de vista.
+fn keep_open(path: &Path, image: &Arc<Image>, bytes: usize, cx: &mut Context<MelvenApp>) {
+    let now = Instant::now();
+    if !OPEN.lock().unwrap_or_else(|e| e.into_inner()).touch(path, image, bytes, now, OPEN_BYTES) {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        // espera a rolagem passar, e desenha de novo: o que está à vista é o que for usado depois disto
+        cx.background_executor().timer(Duration::from_millis(700)).await;
+        let since = Instant::now();
+        let _ = this.update(cx, |_, cx| cx.notify());
+        cx.background_executor().timer(Duration::from_millis(300)).await;
+        let out = OPEN.lock().unwrap_or_else(|e| e.into_inner()).trim(since, OPEN_BYTES);
+        cx.update(|cx| out.into_iter().for_each(|image| image.remove_asset(cx)));
+    })
+    .detach();
+}
 
 impl MelvenApp {
     pub(crate) fn render_media(&self, id: usize, text: &str, cwd: &str, tall: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -205,7 +284,8 @@ impl MelvenApp {
     /// Imagens do computador, uma embaixo da outra; um clique abre a original.
     pub(crate) fn render_pictures(&self, id: usize, paths: Vec<PathBuf>, tall: f32, cx: &mut Context<Self>) -> Option<Div> {
         let d = ds(cx);
-        let mut row = div().v_flex().gap(px(8.));
+        // numa coluna estreita, uma imagem larga encolhe em vez de sair cortada
+        let mut row = div().v_flex().max_w_full().gap(px(8.));
         let mut any = false;
         for (n, path) in paths.into_iter().enumerate() {
             let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,6 +308,11 @@ impl MelvenApp {
             let Some((picture, (w, h))) = state.clone() else { continue };
             drop(loaded);
             any = true;
+            // medindo escondida: basta o tamanho, sem abrir a imagem
+            let hidden = self.measuring.get();
+            if !hidden {
+                keep_open(&path, &picture, (w * h * 4.) as usize, cx);
+            }
             let scale = (WIDE / w).min(tall / h).min(1.);
             row = row.child(
                 div()
@@ -240,7 +325,7 @@ impl MelvenApp {
                     .shadow(d.shadow_surface())
                     .cursor_pointer()
                     .on_click(move |_, _, cx| cx.open_with_system(&path))
-                    .child(img(picture).size_full().rounded(px(12.)).object_fit(ObjectFit::Contain)),
+                    .when(!hidden, |s| s.child(img(picture).size_full().rounded(px(12.)).object_fit(ObjectFit::Contain))),
             );
         }
         any.then_some(row)
@@ -249,7 +334,34 @@ impl MelvenApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{find, without_pictures};
+    use super::{Open, find, without_pictures};
+    use gpui_kit::{Image, ImageFormat};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn old_pictures_leave_and_the_ones_in_view_stay() {
+        let (mut open, start) = (Open::default(), Instant::now());
+        let picture = |n: u8| Arc::new(Image::from_bytes(ImageFormat::Png, vec![n]));
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut asked = vec![];
+        for n in 0..5u8 {
+            asked.push(open.touch(Path::new(&n.to_string()), &picture(n), 10, at(n as u64), 30));
+        }
+        // passou do limite na quarta; a limpeza é marcada uma vez só
+        assert_eq!(asked, [false, false, false, true, false]);
+        // a mais antiga voltou à vista
+        open.touch(Path::new("0"), &picture(0), 10, at(5), 30);
+        assert_eq!(open.trim(at(4), 30).len(), 2);
+        let mut left: Vec<_> = open.all.keys().map(|p| p.display().to_string()).collect();
+        left.sort();
+        assert_eq!(left, ["0", "3", "4"]);
+        // todas à vista: ninguém sai, mesmo acima do limite
+        assert!(open.trim(at(0), 5).is_empty());
+        // e a próxima limpeza pode ser marcada
+        assert!(open.touch(Path::new("9"), &picture(9), 10, at(6), 30));
+    }
 
     #[test]
     fn a_shown_picture_leaves_the_text() {

@@ -91,31 +91,60 @@ fn entrance(url: &str) -> bool {
         || ["accounts.", "login.", "auth."].iter().any(|w| host.starts_with(w))
 }
 
+/// "a%20b" vira "a b".
+fn decoded(raw: &str) -> String {
+    let raw = raw.as_bytes();
+    let (mut out, mut i) = (vec![], 0);
+    while i < raw.len() {
+        let hex = raw.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex.filter(|_| raw[i] == b'%') {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(raw[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `http://localhost:3000/a` vira `localhost:3000/a`; um arquivo, o caminho dentro do workspace.
 fn label(at: &str, root: &Path) -> String {
     if let Some(raw) = at.strip_prefix("file://") {
-        let raw = raw.split(['?', '#']).next().unwrap_or(raw).as_bytes();
-        let (mut out, mut i) = (vec![], 0);
-        while i < raw.len() {
-            let hex = raw.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
-            match hex.filter(|_| raw[i] == b'%') {
-                Some(b) => {
-                    out.push(b);
-                    i += 3;
-                }
-                None => {
-                    out.push(raw[i]);
-                    i += 1;
-                }
-            }
-        }
-        let path = PathBuf::from(String::from_utf8_lossy(&out).into_owned());
+        let path = PathBuf::from(decoded(raw.split(['?', '#']).next().unwrap_or(raw)));
         return path.strip_prefix(root).unwrap_or(&path).display().to_string();
     }
     if at == "about:blank" {
         return String::new();
     }
     at.strip_prefix("http://").unwrap_or(at).trim_end_matches('/').to_string()
+}
+
+/// O arquivo de um link do texto: "PERFORMANCE.md", "src/main.rs:12", "file:///a/b%20c.png#L3". Só se ele existe.
+fn local(url: &str, dir: &Path) -> Option<PathBuf> {
+    let raw = url.strip_prefix("file://").unwrap_or(url);
+    if raw.is_empty() || raw.contains("://") {
+        return None;
+    }
+    let find = |raw: &str| {
+        let raw = decoded(raw);
+        let path = match raw.strip_prefix("~/") {
+            Some(rest) => std::env::home_dir()?.join(rest),
+            None => dir.join(raw),
+        };
+        // sem os "..", para a aba ser a mesma da lista
+        let path = if path.components().any(|c| c == std::path::Component::ParentDir) { path.canonicalize().ok()? } else { path.components().collect() };
+        path.is_file().then_some(path)
+    };
+    // o nome inteiro primeiro: um arquivo pode ter "#" ou ":" no nome
+    let bare = raw.split('#').next().unwrap_or(raw);
+    let line = |s: &str| s.rsplit_once(':').filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map(|(s, _)| s.to_string());
+    let once = line(bare);
+    let twice = once.as_deref().and_then(line);
+    [Some(raw.to_string()), Some(bare.to_string()), once, twice].into_iter().flatten().filter(|s| !s.is_empty()).find_map(|s| find(&s))
 }
 
 fn web(url: &str) -> bool {
@@ -150,6 +179,20 @@ impl Files {
 impl MelvenApp {
     /// Um link clicado no chat: no painel, ou no navegador da pessoa com Ctrl.
     pub(crate) fn open_link(&mut self, url: &str, outside: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !web(url) && !url.starts_with("mailto:") {
+            // o caminho parte da pasta da conversa ou, num arquivo aberto no painel, da pasta dele
+            let near = self.files.shown.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+            let dirs = self.folder().map(PathBuf::from).into_iter().chain(near);
+            if let Some(path) = dirs.into_iter().find_map(|d| local(url, &d)) {
+                self.files.open = true;
+                let folder = self.folder();
+                self.sync_files(folder.as_deref(), window, cx);
+                return self.open_file(path, window, cx);
+            }
+            if !url.contains("://") && !url.starts_with('#') {
+                return self.toast(crate::toast::Kind::Warning, format!("Couldn't find {}", ds::cut(url, 60)), None, cx);
+            }
+        }
         match live::address(url).filter(|_| web(url) && !outside && preview::chrome().is_some()) {
             Some(url) => self.open_site(Some(url), window, cx),
             // de um texto escrito por um agente só saem endereços comuns, e não o que abre outro programa
@@ -334,7 +377,10 @@ impl MelvenApp {
         cx.spawn_in(window, async move |this, cx| {
             // cada quadro ocupa a placa de vídeo até ser solto
             let mut last: Option<Arc<RenderImage>> = None;
-            while let Ok(new) = news.recv().await {
+            // Só o quadro mais recente de uma sequência precisa chegar à GPU.
+            // Um evento de navegação, erro ou cópia preserva a ordem original.
+            let mut pending = None;
+            while let Some(new) = crate::live::next_news(&news, &mut pending).await {
                 let old = if let News::Frame(f) = &new { last.replace(f.clone()) } else { None };
                 let alive = this.update_in(cx, |this, window, cx| {
                     this.page_news(turn, new, window, cx);
@@ -426,7 +472,7 @@ impl MelvenApp {
         // durante a animação e o arrasto a largura muda a cada quadro
         let still = self.files.dragging.is_none() && self.fx.show("files", self.files.open, 260).is_some_and(|t| t >= 1.);
         let wide = fit(self.files.width, self.files_room(window)).round();
-        let open = self.files.open;
+        let open = self.files.open && self.scene_visible(window);
         let tabs = self.files.tabs.len();
         for (i, o) in self.files.pages().enumerate() {
             let Some(p) = o.web.as_deref_mut() else { continue };
@@ -665,7 +711,7 @@ impl MelvenApp {
             }
         };
         let (up, out) = (press.clone(), press.clone());
-        let (middle, middle_up, middle_out) = (press.clone(), press.clone(), press.clone());
+        let other = press.clone();
         let (hover, wheel, pinch) = (spot.clone(), spot.clone(), spot);
         let (place, me) = (p.place.clone(), cx.entity_id());
         div()
@@ -720,35 +766,39 @@ impl MelvenApp {
                 let held = match ev.pressed_button {
                     Some(MouseButton::Left) => Some(Button::Left),
                     Some(MouseButton::Middle) => Some(Button::Middle),
+                    Some(MouseButton::Right) => Some(Button::Right),
                     _ => None,
                 };
                 send(this, Do::Move { x, y, held, with: live::modifiers(&ev.modifiers) });
             }))
-            // o botão do meio arrasta as telas de desenho
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    if let Some(p) = this.files.page_turn(turn) {
-                        p.touched = Some(Instant::now());
-                        p.focus.clone().focus(window, cx);
-                    }
-                    middle(this, Button::Middle, ev.position, true, ev.click_count, &ev.modifiers);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(move |this, ev: &MouseUpEvent, _, _| {
-                    middle_up(this, Button::Middle, ev.position, false, ev.click_count, &ev.modifiers)
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Middle,
-                cx.listener(move |this, ev: &MouseUpEvent, window, _| {
-                    if this.files.page_turn(turn).is_some_and(|p| p.focus.is_focused(window)) {
-                        middle_out(this, Button::Middle, ev.position, false, ev.click_count, &ev.modifiers);
-                    }
-                }),
-            )
+            // o do meio arrasta as telas de desenho, e o direito abre o menu da própria página
+            .map(|s| {
+                [(MouseButton::Middle, Button::Middle), (MouseButton::Right, Button::Right)].into_iter().fold(s, |s, (mouse, button)| {
+                    let (down, up, out) = (other.clone(), other.clone(), other.clone());
+                    s.on_mouse_down(
+                        mouse,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            if let Some(p) = this.files.page_turn(turn) {
+                                p.touched = Some(Instant::now());
+                                p.focus.clone().focus(window, cx);
+                            }
+                            down(this, button, ev.position, true, ev.click_count, &ev.modifiers);
+                        }),
+                    )
+                    .on_mouse_up(
+                        mouse,
+                        cx.listener(move |this, ev: &MouseUpEvent, _, _| up(this, button, ev.position, false, ev.click_count, &ev.modifiers)),
+                    )
+                    .on_mouse_up_out(
+                        mouse,
+                        cx.listener(move |this, ev: &MouseUpEvent, window, _| {
+                            if this.files.page_turn(turn).is_some_and(|p| p.focus.is_focused(window)) {
+                                out(this, button, ev.position, false, ev.click_count, &ev.modifiers);
+                            }
+                        }),
+                    )
+                })
+            })
             .on_key_up(cx.listener(move |this, ev: &KeyUpEvent, _, _| {
                 if ev.keystroke.key == "space" && this.files.page_turn(turn).is_some_and(|p| std::mem::take(&mut p.space)) {
                     send(this, Do::Space(false));
@@ -775,7 +825,28 @@ impl MelvenApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{entrance, label};
+    use super::{entrance, label, local};
+
+    #[test]
+    fn a_link_to_a_file_finds_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir(dir.join("src")).unwrap();
+        for name in ["LEIA.md", "src/a b.rs", "c#.md"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let is = |url: &str, name: &str| assert_eq!(local(url, dir), Some(dir.join(name)), "{url}");
+        is("LEIA.md", "LEIA.md");
+        is("./LEIA.md#titulo", "LEIA.md");
+        is("src/a%20b.rs:12", "src/a b.rs");
+        is("src/a b.rs:12:4", "src/a b.rs");
+        is("c#.md", "c#.md");
+        is(&format!("file://{}/src/a%20b.rs", dir.display()), "src/a b.rs");
+        assert_eq!(local("src/../LEIA.md", dir), dir.join("LEIA.md").canonicalize().ok());
+        for none in ["src", "nada.md", "", "#titulo", "https://site.com/LEIA.md", "javascript:alert(1)"] {
+            assert_eq!(local(none, dir), None, "{none}");
+        }
+    }
 
     #[test]
     fn login_pages_are_not_where_to_return() {

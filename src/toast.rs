@@ -25,6 +25,8 @@ pub enum Kind {
 pub enum Act {
     /// devolve o chat apagado ao lugar dele na lista
     Undo(usize, Box<store::Chat>),
+    /// devolve um cartão do Overview ao lugar dele
+    Card(usize, Box<crate::overview::Card>),
     /// vai até este chat
     Open(String),
 }
@@ -55,7 +57,7 @@ pub struct Toasts {
 impl Toasts {
     /// Põe um aviso e devolve o número dele. Um igual ainda aberto só recomeça o tempo.
     fn push(&mut self, kind: Kind, text: String, act: Option<Act>, left: Option<u64>, passing: bool) -> Option<u64> {
-        if !matches!(act, Some(Act::Undo(..)))
+        if !matches!(act, Some(Act::Undo(..) | Act::Card(..)))
             && let Some(same) = self.list.iter_mut().find(|t| t.open && t.kind == kind && t.text == text)
         {
             (same.left, same.act, same.passing) = (left, act, same.passing && passing);
@@ -147,6 +149,7 @@ impl MelvenApp {
         self.toasts.close(id);
         match act {
             Some(Act::Undo(at, chat)) => self.undo_delete(at, *chat, window, cx),
+            Some(Act::Card(at, card)) => self.undo_card(at, *card, cx),
             Some(Act::Open(chat)) => self.open_recent(&chat, window, cx),
             None => {}
         }
@@ -197,7 +200,7 @@ impl MelvenApp {
                 Kind::Info => ("info", d.icon_default),
             };
             let height = t.height.clone();
-            let label = t.act.as_ref().map(|a| if matches!(a, Act::Undo(..)) { "Undo" } else { "Open" });
+            let label = t.act.as_ref().map(|a| if matches!(a, Act::Undo(..) | Act::Card(..)) { "Undo" } else { "Open" });
             let card = div()
                 .id(("toast", id as usize))
                 .absolute()

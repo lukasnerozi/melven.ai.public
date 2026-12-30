@@ -49,6 +49,7 @@ pub enum Do {
 pub enum Button {
     Left,
     Middle,
+    Right,
 }
 
 impl Button {
@@ -57,6 +58,7 @@ impl Button {
         match self {
             Button::Left => ("left", 1),
             Button::Middle => ("middle", 4),
+            Button::Right => ("right", 2),
         }
     }
 }
@@ -90,6 +92,21 @@ pub enum News {
     Copied(String),
     /// o Chrome não abriu ou fechou
     Gone(&'static str),
+}
+
+pub async fn next_news(news: &smol::channel::Receiver<News>, pending: &mut Option<News>) -> Option<News> {
+    let mut event = match pending.take() {
+        Some(event) => event,
+        None => news.recv().await.ok()?,
+    };
+    if matches!(event, News::Frame(_)) {
+        match news.try_recv() {
+            Ok(next @ News::Frame(_)) => event = next,
+            Ok(control) => *pending = Some(control),
+            Err(_) => {}
+        }
+    }
+    Some(event)
 }
 
 pub struct Live {
@@ -427,6 +444,8 @@ struct Pipe {
     /// a caixa de entrada da aba
     inbox: mpsc::Sender<Value>,
     session: OnceLock<String>,
+    /// O pedido de imagem em curso; vazio com a aba escondida.
+    cast: Mutex<Option<Value>>,
     /// a aba vazia do Chrome, atrás da qual a página se esconde por um instante
     empty: OnceLock<String>,
     /// o pedido de cópia que espera resposta
@@ -550,7 +569,7 @@ const FAILED: &str = "Could not open this page";
 fn run(to: String, kind: Kind, scale: f32, rx: mpsc::Receiver<Do>, news: &smol::channel::Sender<News>) -> Result<(), &'static str> {
     let chrome = Chrome::open(&kind, scale)?;
     let (inbox, from) = mpsc::channel();
-    let pipe = Arc::new(Pipe { chrome, kind, inbox, session: OnceLock::new(), empty: OnceLock::new(), copy: AtomicU64::new(0), busy: Default::default(), done: Condvar::new() });
+    let pipe = Arc::new(Pipe { chrome, kind, inbox, session: OnceLock::new(), cast: Mutex::default(), empty: OnceLock::new(), copy: AtomicU64::new(0), busy: Default::default(), done: Condvar::new() });
     // fecha a página quando a aba some, mesmo que ela esteja presa
     let hands = {
         let pipe = pipe.clone();
@@ -694,7 +713,14 @@ fn watch(pipe: &Pipe, from: &From, frame: &str, news: &smol::channel::Sender<New
             }
             Some("Page.navigatedWithinDocument") if main(&p["frameId"]) => p["url"].as_str().map(|u| News::At(u.into())),
             Some("Page.frameStartedLoading") if main(&p["frameId"]) => Some(News::Loading(true)),
-            Some("Page.frameStoppedLoading") if main(&p["frameId"]) => Some(News::Loading(false)),
+            Some("Page.frameStoppedLoading") if main(&p["frameId"]) => {
+                // um pedido de imagem feito enquanto a página trocava pode se perder, e ela ficaria em branco
+                if let Ok(Some(ask)) = pipe.cast.lock().map(|now| now.clone()) {
+                    pipe.write("Page.stopScreencast", json!({}));
+                    pipe.write("Page.startScreencast", ask);
+                }
+                Some(News::Loading(false))
+            }
             Some("Inspector.targetCrashed") => return None,
             _ if msg["id"].as_u64().is_some_and(|id| id == pipe.copy.load(Ordering::Relaxed)) => {
                 msg["result"]["result"]["value"].as_str().filter(|t| !t.is_empty()).map(|t| News::Copied(t.into()))
@@ -857,7 +883,11 @@ fn obey(pipe: &Pipe, rx: &mpsc::Receiver<Do>) {
         };
         let cast = |(w, h, scale): (u32, u32, f32)| {
             let (w, h) = ((w as f32 * scale).ceil(), (h as f32 * scale).ceil());
-            pipe.write("Page.startScreencast", json!({ "format": "jpeg", "quality": 92, "maxWidth": w, "maxHeight": h }))
+            let ask = json!({ "format": "jpeg", "quality": 92, "maxWidth": w, "maxHeight": h });
+            if let Ok(mut now) = pipe.cast.lock() {
+                *now = Some(ask.clone());
+            }
+            pipe.write("Page.startScreencast", ask)
         };
         let sent = match what {
             Do::Size(w, h, scale) => {
@@ -885,7 +915,12 @@ fn obey(pipe: &Pipe, rx: &mpsc::Receiver<Do>) {
                 }
                 match (show, size) {
                     (true, Some(size)) => cast(size),
-                    _ => pipe.write("Page.stopScreencast", json!({})),
+                    _ => {
+                        if let Ok(mut now) = pipe.cast.lock() {
+                            *now = None;
+                        }
+                        pipe.write("Page.stopScreencast", json!({}))
+                    }
                 }
             }
             Do::Go(url) => {
@@ -1014,6 +1049,24 @@ mod tests {
     use crate::preview;
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn newest_frame_preserves_navigation_order() {
+        let frame = || super::Arc::new(super::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]));
+        let (tx, rx) = smol::channel::bounded(2);
+        let mut pending = None;
+        let latest = frame();
+        tx.try_send(News::Frame(frame())).unwrap();
+        tx.try_send(News::Frame(latest.clone())).unwrap();
+        let mut next = || smol::block_on(super::next_news(&rx, &mut pending));
+        assert!(matches!(next(), Some(News::Frame(f)) if super::Arc::ptr_eq(&f, &latest)));
+        tx.try_send(News::Frame(frame())).unwrap();
+        tx.try_send(News::Loading(true)).unwrap();
+        drop(tx);
+        assert!(matches!(next(), Some(News::Frame(_))));
+        assert!(matches!(next(), Some(News::Loading(true))));
+        assert!(next().is_none());
+    }
 
     #[test]
     fn only_this_machine() {
@@ -1286,7 +1339,7 @@ mod tests {
         }
         // como um artefato: o conteúdo é de outro site, numa moldura
         let (inner, seen) = serve("<body style='margin:0;height:3000px'><script>
-            for(const t of ['wheel','mousedown','mousemove','mouseup','keydown','keyup'])
+            for(const t of ['wheel','mousedown','mousemove','mouseup','contextmenu','keydown','keyup'])
             addEventListener(t,e=>fetch('/ev/'+t+'?'+[+e.ctrlKey,e.buttons??'',e.code??'',+!!e.repeat,devicePixelRatio,innerWidth]));
             </script>");
         let body = format!("<body style='margin:0'><iframe src='http://127.0.0.1:{inner}/' style='border:0;width:100vw;height:300px'></iframe>");
@@ -1310,6 +1363,12 @@ mod tests {
         has("/ev/mousemove?0,4,");
         live.send(middle(false));
         has("/ev/mouseup?0,0,");
+        // o botão direito abre o menu que a própria página desenha
+        for down in [true, false] {
+            live.send(Do::Press { x: 100., y: 100., button: Button::Right, down, clicks: 1, with: 0 });
+        }
+        has("/ev/mousedown?0,2,");
+        has("/ev/contextmenu?0,");
         for down in [true, false] {
             live.send(Do::Press { x: 100., y: 100., button: Button::Left, down, clicks: 1, with: 0 });
         }
@@ -1354,6 +1413,33 @@ mod tests {
         println!("QUADROS {frames}");
         // fluido são uns 120; a folga é para uma máquina ocupada
         assert!(frames > 30, "só {frames} quadros em 2 s");
+    }
+
+    #[test]
+    #[ignore = "mede o primeiro evento de rolagem numa página local"]
+    fn measure_scroll() {
+        assert!(preview::chrome().is_some());
+        let (port, seen) = serve("<body style='height:9000px'><script>addEventListener('scroll',()=>fetch('/scrolled'),{once:true})</script>");
+        let (live, rx) = Live::open(format!("http://localhost:{port}/"), Kind::Here, 1.);
+        live.send(Do::Size(400, 300, 1.));
+        live.send(Do::Show(true));
+        assert!(until(&rx, |n| matches!(n, News::Loading(false)).then_some(())).is_some());
+        let start = Instant::now();
+        live.send(Do::Roll { x: 50., y: 50., dy: 160., with: 0 });
+        while !has_now(&seen, "/scrolled") && start.elapsed() < Duration::from_secs(5) {
+            while rx.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(has_now(&seen, "/scrolled"));
+        eprintln!("wheel to local scroll callback {:?}", start.elapsed());
+        drop(live);
+        let start = Instant::now();
+        while !rx.is_closed() && start.elapsed() < Duration::from_secs(5) {
+            while rx.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rx.is_closed());
+        eprintln!("close to disconnect {:?}", start.elapsed());
     }
 
     #[test]

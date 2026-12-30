@@ -1,4 +1,6 @@
 //! Chats e workspaces em ~/.local/share/melven, no mesmo formato da versão Python.
+mod archive;
+use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,24 @@ pub enum Item {
     },
 }
 
+/// O escritor compartilha a versão que recebeu até a próxima edição.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(transparent)]
+pub struct Items(Arc<Vec<Item>>);
+
+impl From<Vec<Item>> for Items {
+    fn from(items: Vec<Item>) -> Self { Self(Arc::new(items)) }
+}
+
+impl std::ops::Deref for Items {
+    type Target = Vec<Item>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl std::ops::DerefMut for Items {
+    fn deref_mut(&mut self) -> &mut Self::Target { Arc::make_mut(&mut self.0) }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Chat {
@@ -41,8 +61,10 @@ pub struct Chat {
     pub model: Option<String>,
     pub title: String,
     pub session: Option<String>,
-    pub history: Vec<serde_json::Value>,
-    pub items: Vec<Item>,
+    pub history: Arc<Vec<serde_json::Value>>,
+    pub items: Items,
+    #[serde(skip)]
+    pub(crate) source: Option<Arc<archive::Source>>,
     pub updated: f64,
     pub real_model: Option<String>,
     pub titled: bool,
@@ -54,6 +76,17 @@ pub struct Chat {
 }
 
 impl Chat {
+    pub fn empty(&self) -> bool {
+        self.source.as_ref().map_or_else(|| self.items.is_empty(), |s| s.empty)
+    }
+
+    fn full(&self) -> Option<&Chat> {
+        match &self.source {
+            Some(source) => source.get(&self.id),
+            None => Some(self),
+        }
+    }
+
     /// O título, ou "New chat" enquanto não há um.
     pub fn name(&self) -> String {
         let title = self.title.trim();
@@ -97,6 +130,21 @@ fn private(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+/// Só publica o arquivo depois de descarregar o buffer sem erro.
+pub fn write_json(file: &Path, data: &impl Serialize) -> io::Result<()> {
+    use io::Write;
+    let dir = file.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    {
+        let mut writer = io::BufWriter::with_capacity(64 * 1024, &mut tmp);
+        serde_json::to_writer(&mut writer, data)?;
+        writer.flush()?;
+    }
+    tmp.persist(file)?;
+    Ok(())
 }
 
 /// Troca um arquivo da pasta de dados de uma vez: uma falha no meio não o corta.
@@ -209,6 +257,7 @@ impl Project {
 }
 
 pub struct Store {
+    writer: archive::Writer,
     dir: PathBuf,
     pub chats: Vec<Chat>,
     pub workspaces: Vec<Workspace>,
@@ -259,8 +308,9 @@ fn keep_copy(dir: &Path, name: &str) -> io::Result<()> {
 impl Store {
     pub fn load(dir: PathBuf) -> io::Result<Self> {
         let first = !dir.join("projects.json").exists();
+        let (writer, chats) = archive::Writer::open(&dir)?;
         let mut store = Self {
-            chats: read_list(&dir.join("chats.json"))?,
+            writer, chats,
             workspaces: read_list(&dir.join("workspaces.json"))?,
             projects: read_list(&dir.join("projects.json"))?,
             dir,
@@ -273,8 +323,10 @@ impl Store {
             }
         }
         // Conversas sem projeto: de antes do cadastro de workspaces, ou um arquivo escrito pela metade.
-        for chat in store.chats.iter().filter(|c| !c.items.is_empty() && !c.cwd.is_empty()) {
-            if !store.projects.iter().any(|p| p.path == chat.cwd) {
+        let mut paths: std::collections::HashSet<_> = store.projects.iter().map(|p| p.path.clone()).collect();
+        for chat in store.chats.iter().filter(|c| !c.empty() && !c.cwd.is_empty()) {
+            if !paths.contains(&chat.cwd) {
+                paths.insert(chat.cwd.clone());
                 let ws = Workspace::new(&folder_name(&chat.cwd));
                 store.projects.push(Project::new(&chat.cwd, &ws.name, &ws.id, now()));
                 store.workspaces.push(ws);
@@ -282,8 +334,9 @@ impl Store {
             }
         }
         // Projeto de um workspace que não existe mais: volta a aparecer num com o nome dele.
+        let ids: std::collections::HashSet<_> = store.workspaces.iter().map(|w| w.id.clone()).collect();
         for p in &mut store.projects {
-            if !store.workspaces.iter().any(|w| w.id == p.workspace) {
+            if !ids.contains(&p.workspace) {
                 let ws = Workspace::new(&p.name);
                 p.workspace = ws.id.clone();
                 store.workspaces.push(ws);
@@ -326,17 +379,30 @@ impl Store {
         crate::workspaces::cover::fresh(&used)
     }
 
-    pub fn write(&self, file: &str, data: &impl Serialize) -> io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
-        serde_json::to_writer(&mut tmp, data)?;
-        tmp.persist(self.dir.join(file))?;
-        Ok(())
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        let keep: Vec<&Chat> = self.chats.iter().filter(|c| !c.items.is_empty()).collect();
-        self.write("chats.json", &keep)
+    pub fn write(&self, file: &str, data: &impl Serialize) -> io::Result<()> {
+        write_json(&self.dir.join(file), data)
+    }
+
+    pub fn save(&mut self) -> io::Result<()> {
+        self.writer.save(&self.chats, |_| true, false)
+    }
+
+    pub fn finish(&mut self) -> io::Result<()> {
+        if !self.writer.dirty.is_empty() {
+            self.save()?;
+        }
+        self.writer.finish()
+    }
+
+    pub fn restore(&mut self, at: usize, chat: Chat) {
+        if chat.source.is_none() {
+            self.writer.dirty.insert(chat.id.clone());
+        }
+        self.chats.insert(at.min(self.chats.len()), chat);
     }
 
     pub fn workspace(&self, id: &str) -> Option<&Workspace> {
@@ -354,7 +420,7 @@ impl Store {
 
     /// O workspace em que uma conversa está.
     pub fn home_of(&self, chat: &str) -> Option<&str> {
-        Some(self.project(&self.get(chat)?.cwd)?.workspace.as_str())
+        Some(self.project(&self.head(chat)?.cwd)?.workspace.as_str())
     }
 
     fn put_workspaces(&mut self, list: Vec<Workspace>) -> io::Result<()> {
@@ -461,13 +527,12 @@ impl Store {
         let (out, keep): (Vec<_>, Vec<_>) = self.projects.iter().cloned().partition(|p| gone(p));
         let lost = |c: &Chat| out.iter().any(|p| p.path == c.cwd);
         self.write("projects.json", &keep)?;
-        if self.chats.iter().any(|c| lost(c) && !c.items.is_empty()) {
-            let chats: Vec<_> = self.chats.iter().filter(|c| !lost(c) && !c.items.is_empty()).collect();
-            if let Err(e) = self.write("chats.json", &chats) {
-                // Se o segundo arquivo falhar, mantenha os projetos como estavam.
-                self.write("projects.json", &self.projects)?;
-                return Err(e);
-            }
+        if self.chats.iter().any(|c| lost(c) && !c.empty())
+            && let Err(e) = self.writer.save(&self.chats, |c| !lost(c), true)
+        {
+            // Se o segundo arquivo falhar, mantenha os projetos como estavam.
+            self.write("projects.json", &self.projects)?;
+            return Err(e);
         }
         for c in self.chats.iter().filter(|c| lost(c)) {
             let _ = std::fs::remove_dir_all(self.dir.join("attachments").join(&c.id));
@@ -492,6 +557,7 @@ impl Store {
     pub fn new_chat(&mut self, agent: &str, cwd: &str) -> String {
         let id = format!("{:x}", (now() * 1e6) as u64);
         let id = id[id.len().saturating_sub(10)..].to_string();
+        self.writer.dirty.insert(id.clone());
         self.chats.push(Chat {
             id: id.clone(),
             agent: agent.into(),
@@ -503,19 +569,50 @@ impl Store {
         id
     }
 
-    pub fn get(&self, id: &str) -> Option<&Chat> {
+    /// Os editados não têm mais source e permanecem até a confirmação do escritor.
+    pub fn unload(&mut self, id: &str) {
+        if let Some(source) = self.chats.iter_mut().find(|c| c.id == id)
+            .and_then(|c| c.source.as_mut()).and_then(Arc::get_mut)
+        {
+            source.unload();
+        }
+    }
+
+    pub fn head(&self, id: &str) -> Option<&Chat> {
         self.chats.iter().find(|c| c.id == id)
     }
 
+    pub fn get(&self, id: &str) -> Option<&Chat> {
+        self.head(id)?.full()
+    }
+
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Chat> {
-        self.chats.iter_mut().find(|c| c.id == id)
+        let chat = self.chats.iter_mut().find(|c| c.id == id)?;
+        if chat.source.is_some() {
+            *chat = chat.full()?.clone();
+        }
+        if !self.writer.dirty.contains(id) {
+            self.writer.dirty.insert(id.to_owned());
+        }
+        Some(chat)
+    }
+
+    /// Quantidade e última atividade dos chats com mensagens, por pasta.
+    pub fn chat_stats(&self) -> std::collections::HashMap<&str, (usize, f64)> {
+        let mut stats = std::collections::HashMap::new();
+        for chat in self.chats.iter().filter(|c| !c.empty()) {
+            let entry = stats.entry(chat.cwd.as_str()).or_insert((0, chat.updated));
+            entry.0 += 1;
+            entry.1 = entry.1.max(chat.updated);
+        }
+        stats
     }
 
     /// Chats de um projeto: vazio primeiro, depois do mais recente ao mais antigo.
     pub fn in_project(&self, cwd: &str) -> Vec<&Chat> {
         let mut v: Vec<&Chat> = self.chats.iter().filter(|c| c.cwd == cwd).collect();
         v.sort_by(|a, b| {
-            (!a.items.is_empty()).cmp(&!b.items.is_empty()).then(
+            (!a.empty()).cmp(&!b.empty()).then(
                 b.updated
                     .partial_cmp(&a.updated)
                     .unwrap_or(std::cmp::Ordering::Equal),
@@ -527,6 +624,29 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stats_ignore_drafts_and_keep_latest_activity_per_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load(dir.path().into()).unwrap();
+        for (cwd, updated) in [("a", 3.), ("b", 2.), ("a", 1.)] {
+            let items = vec![super::Item::User { t: "ok".into(), at: updated, voice: false, files: vec![] }];
+            store.chats.push(super::Chat { cwd: cwd.into(), items: items.into(), updated, ..Default::default() });
+        }
+        store.chats.push(super::Chat { cwd: "a".into(), updated: 9., ..Default::default() });
+        assert_eq!(store.chat_stats(), std::collections::HashMap::from([("a", (2, 3.)), ("b", (1, 2.))]));
+    }
+
+    #[test]
+    fn buffered_write_preserves_previous_file_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        let data = vec!["á".repeat(70000)];
+        super::write_json(&path, &data).unwrap();
+        let invalid = std::collections::HashMap::from([((1, 2), 3)]);
+        assert!(super::write_json(&path, &invalid).is_err());
+        assert_eq!(fs::read(&path).unwrap(), serde_json::to_vec(&data).unwrap());
+    }
+
     use super::{BACKUP, BACKUP_ART, Store, adopt, pick_dir};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;

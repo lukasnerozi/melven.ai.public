@@ -30,8 +30,12 @@ pub fn png(picture: &DynamicImage) -> image::ImageResult<Vec<u8>> {
 
 /// Corta o centro em quadrado e devolve um PNG pequeno.
 pub fn thumbnail(path: &Path) -> Result<Vec<u8>, String> {
+    thumbnail_at(path, SIDE)
+}
+
+pub fn thumbnail_at(path: &Path, side: u32) -> Result<Vec<u8>, String> {
     open(path)
-        .and_then(|p| png(&p.resize_to_fill(SIDE, SIDE, FilterType::Triangle)))
+        .and_then(|p| png(&p.resize_to_fill(side, side, FilterType::Triangle)))
         .map_err(|_| "Couldn't open this file as an image. Try PNG, JPG or WebP.".into())
 }
 

@@ -172,6 +172,10 @@ impl MelvenApp {
         let d = ds(cx);
         let _shade = ds::faded(t);
         let i = self.room.editing;
+        let hears = self.pet_chat(i).map(|c| c.id.clone()).filter(|id| self.in_call(id)).map(|id| {
+            let open = self.calls.get(&id).is_some_and(|c| c.mic);
+            (id, open)
+        });
         let list = div()
             .w(px(240.))
             .p(px(6.))
@@ -198,6 +202,14 @@ impl MelvenApp {
                     }
                 }),
             ))
+            .children(hears.map(|(chat, open)| {
+                let (glyph, text) = if open { ("micoff", "Stop hearing me") } else { ("mic", "Hear me") };
+                crate::menu_item("pet-menu-mic", &d).child(icon(glyph, 16., d.icon_default)).child(text).on_click(cx.listener(move |this, _, _, cx| {
+                    if this.close_pet_menu() {
+                        this.set_mic(&chat, !open, cx);
+                    }
+                }))
+            }))
             .child(div().h(px(1.)).mx(px(8.)).my(px(6.)).bg(d.meter_track))
             .child(crate::menu_item("pet-menu-remove", &d).child(icon("close", 16., d.icon_default)).child("Take out of the room").on_click(
                 cx.listener(move |this, _, window, cx| {

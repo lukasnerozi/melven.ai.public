@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Quantos cabem na sala (e as teclas Ctrl+1 a Ctrl+5).
-const MOST: usize = 5;
+pub const MOST: usize = 5;
 /// Parado há tanto tempo, dorme.
 const NAP: f32 = 25.;
 /// Quem está na vez cresce até aqui.
@@ -209,6 +209,7 @@ fn first_pets() -> Vec<Pet> {
         Pet::new("gemini", "triangle", "ff3d9a", "bow"),
         Pet::new("codex", "square", "1a80ff", "glasses"),
         Pet::new("ollama", "ball", "f4f4f4", "cowboy"),
+        Pet::new("opencode", "square", "35b88a", "none"),
     ]
 }
 
@@ -474,6 +475,19 @@ fn seats(width: f32, height: f32, n: usize) -> Seats {
     Seats { w, step, x0: (width - step * (k - 1.) - w) / 2. }
 }
 
+/// Os pixels mudam a cada quadro. As abas e o histórico só quando o estado muda.
+struct RoomLayer(WeakEntity<MelvenApp>, bool);
+
+impl Render for RoomLayer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.1 = true;
+        let frame = self.0.upgrade().and_then(|app| app.read(cx).room.frame.clone());
+        div().size_full().flex().justify_center().items_end().children(frame.map(|(f, w, h)| {
+            img(ImageSource::Render(f)).flex_none().w(px(w)).h(px(h)).object_fit(ObjectFit::Fill)
+        }))
+    }
+}
+
 pub struct Room {
     /// a sala `id` está no lugar da conversa
     on: bool,
@@ -493,6 +507,7 @@ pub struct Room {
     alive: bool,
     /// a cena pronta e o tamanho dela na tela
     frame: Option<(Arc<RenderImage>, f32, f32)>,
+    layer: Option<Entity<RoomLayer>>,
     place: std::rc::Rc<Cell<Bounds<Pixels>>>,
     looks: HashMap<LookKey, Arc<Cast>>,
     /// o último desenho pronto de cada bichinho, enquanto o novo não chega
@@ -548,6 +563,7 @@ impl Room {
             clock: Instant::now(),
             alive: false,
             frame: None,
+            layer: None,
             place: Default::default(),
             looks: HashMap::new(),
             sewing: Default::default(),
@@ -645,6 +661,10 @@ impl Room {
         self.on
     }
 
+    pub fn width(&self) -> f32 {
+        self.place.get().size.width.into()
+    }
+
     /// A sala à vista.
     pub fn open(&self) -> Option<&Den> {
         self.dens.iter().find(|d| self.on && d.id == self.id)
@@ -658,14 +678,7 @@ impl Room {
     fn save(&mut self) {
         self.settle();
         let all = Saved { rooms: self.dens.clone() };
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(store::data_dir())?;
-            let mut tmp = tempfile::NamedTempFile::new_in(store::data_dir())?;
-            serde_json::to_writer(&mut tmp, &all)?;
-            tmp.persist(file())?;
-            Ok(())
-        };
-        if let Err(e) = write() {
+        if let Err(e) = store::write_json(&file(), &all) {
             eprintln!("sala: {e}");
         }
     }
@@ -774,22 +787,20 @@ impl MelvenApp {
     fn talk_open(&mut self, turn: u64, cx: &mut Context<Self>) {
         let Some(h) = self.room.hold.as_mut().filter(|h| h.turn == turn) else { return };
         let id = h.chat.clone();
-        if self.store.get(&id).is_none_or(|c| c.agent == "ollama") {
+        if self.store.get(&id).is_none_or(|c| ["ollama", "opencode"].contains(&c.agent.as_str())) {
             self.room.hold = None;
-            self.toast(crate::toast::Kind::Warning, "Ollama has no voice of its own: write to this one, or give it another agent.", None, cx);
+            let name = self.store.get(&id).map_or("This one", |c| agent_name(&c.agent)).to_string();
+            self.toast(crate::toast::Kind::Warning, format!("{name} has no voice of its own: write to this one, or give it another agent."), None, cx);
             cx.notify();
             return;
         }
         h.open = true;
-        self.open_term(&id, cx);
-        // só um microfone aberto por vez
-        for (other, term) in &self.terms {
-            if *other == id {
-                term.send(crate::term::Cmd::Mic(true));
-            } else if self.calls.get(other).is_some_and(|c| c.mic) {
-                term.send(crate::term::Cmd::Mic(false));
-            }
+        if !self.voices.contains(&id) && self.busy_line(&id, cx) {
+            self.room.hold = None;
+            return;
         }
+        self.open_term(&id, cx);
+        self.hold_mic(&id);
         cx.notify();
     }
 
@@ -808,9 +819,7 @@ impl MelvenApp {
                 if me.room.hold.as_ref().is_some_and(|n| n.open && n.chat == h.chat) {
                     return;
                 }
-                if let Some(term) = me.terms.get(&h.chat) {
-                    term.send(crate::term::Cmd::Mic(false));
-                }
+                me.release_mic(&h.chat);
             });
         })
         .detach();
@@ -873,7 +882,7 @@ impl MelvenApp {
             let id = chat.map(|c| c.id.clone()).unwrap_or_default();
             let run = self.running.get(&id);
             let writing = run.is_some_and(|r| r.status == "Writing");
-            let words = chat.and_then(last_words).map_or(0, |(_, t)| t.chars().count());
+            let words = chat.and_then(last_words).map_or(0, |(_, t)| t.chars().take(200).count());
             let ended = match chat.and_then(|c| c.items.last()) {
                 Some(Item::Turn { at, .. }) => *at,
                 _ => 0.,
@@ -995,31 +1004,54 @@ impl MelvenApp {
             return;
         }
         self.room.alive = true;
+        let app = cx.weak_entity();
+        self.room.layer = Some(cx.new(|_| RoomLayer(app, true)));
         cx.spawn_in(window, async move |this, cx| {
             let mut before = Instant::now();
+            let mut quality = crate::frames::Quality::default();
+            let mut native = 1.;
             loop {
                 let begun = Instant::now();
                 let dt = (begun - before).as_secs_f32().min(0.05);
                 before = begun;
                 let next = this.update_in(cx, |me, window, cx| {
+                    me.in_room()?;
+                    if !me.scene_visible(window) {
+                        return Some((None, Duration::from_millis(150)));
+                    }
+                    // Sem foco, aguarda o compositor. Em primeiro plano prepara o próximo em paralelo.
+                    if !window.is_window_active() && me.room.layer.as_ref().is_some_and(|layer| !layer.read(cx).1) {
+                        return Some((None, Duration::from_millis(50)));
+                    }
+                    let old_cut = me.room.cut;
+                    let status: [_; MOST] = std::array::from_fn(|i| me.room.bodies.get(i).map(|b| b.doing));
                     let (mut scene, wait) = me.room_step(dt, cx)?;
-                    scene.scale = window.scale_factor();
+                    if (old_cut - me.room.cut).abs() > 0.01
+                        || status.iter().enumerate().any(|(i, old)| *old != me.room.bodies.get(i).map(|b| b.doing))
+                    {
+                        cx.notify();
+                    }
+                    native = window.scale_factor();
+                    scene.scale = quality.scale(native);
                     scene.back = back_color(&ds(cx));
                     scene.looks = me.wear(scene.z * scene.scale, window, cx);
                     // parados respiram a 30 quadros; com a janela atrás de outra, a 15
-                    let fps = if scene.busy { 60. } else if window.is_window_active() { 30. } else { 15. };
-                    Some((scene, wait.max(Duration::from_secs_f32(1. / fps))))
+                    let fps = if !window.is_window_active() { 15. } else if scene.busy { 60. } else { 30. };
+                    Some((Some(scene), wait.max(Duration::from_secs_f32(1. / fps))))
                 });
                 let Ok(Some((scene, wait))) = next else { break };
-                if scene.w > 0. {
+                if let Some(scene) = scene.filter(|s| s.w > 0.) {
                     let (w, h) = (scene.w, scene.h);
                     let image = cx.background_executor().spawn(async move { scene.draw() }).await;
+                    quality.sample(native, begun.elapsed(), wait);
                     let ok = this.update_in(cx, |me, window, cx| {
                         // cada quadro ocupa a placa de vídeo até ser solto
                         if let Some((old, ..)) = me.room.frame.replace((image, w, h)) {
                             cx.drop_image(old, Some(window));
                         }
-                        cx.notify();
+                        if let Some(layer) = &me.room.layer {
+                            layer.update(cx, |layer, cx| { layer.1 = false; cx.notify(); });
+                        }
                     });
                     if ok.is_err() {
                         break;
@@ -1029,6 +1061,7 @@ impl MelvenApp {
             }
             let _ = this.update_in(cx, |me, window, cx| {
                 me.room.alive = false;
+                me.room.layer = None;
                 if let Some((old, ..)) = me.room.frame.take() {
                     cx.drop_image(old, Some(window));
                 }
@@ -1110,8 +1143,8 @@ impl MelvenApp {
             );
         // Tudo fica preso ao centro da sala: enquanto um painel desliza, a medida e a cena são as
         // de um ou dois quadros atrás, e é o layout que põe os bichinhos no lugar certo.
-        let group = div().relative().flex_none().w(px(width)).h_full().children(self.room.frame.clone().map(|(f, w, h)| {
-            img(ImageSource::Render(f)).absolute().bottom_0().left(px((width - w) / 2.)).w(px(w)).h(px(h)).object_fit(ObjectFit::Fill)
+        let group = div().relative().flex_none().w(px(width)).h_full().children(self.room.layer.clone().map(|view| {
+            AnyView::from(view).cached(StyleRefinement::default().absolute().size_full())
         }));
         let mut crowd = div().absolute().top_0().left_0().right_0().bottom(px(LOW));
         if ready {
@@ -1362,7 +1395,7 @@ impl MelvenApp {
         };
         // de outro projeto: diz qual, antes do que está fazendo
         let status = match chat.filter(|c| self.room.open().is_some_and(|r| r.project != c.cwd)).and_then(|c| self.store.project(&c.cwd)) {
-            Some(p) => format!("{} · {status}", p.name),
+            Some(p) => format!("{} · {status}", cut(&p.name, 18)),
             None => status,
         };
         let t = self.fx.smooth(&format!("pet-name-{i}"), on, 200).unwrap_or(0.);
@@ -1384,7 +1417,7 @@ impl MelvenApp {
                 if e.click_count() == 2 { this.edit_pet(i, window, cx) } else { this.select_pet(i, window, cx) }
             }));
         let el = if self.popup == Popup::None {
-            let act = if pet.agent == "ollama" { "" } else { ", hold to talk" };
+            let act = if ["ollama", "opencode"].contains(&pet.agent.as_str()) { "" } else { ", hold to talk" };
             let how = format!("{}\n{} · Ctrl+{}{act}", cut(&title, 34), agent_name(&pet.agent), i + 1);
             self.tip(el, &format!("pet-name-{i}"), how, ds::Side::Top, cx)
         } else {

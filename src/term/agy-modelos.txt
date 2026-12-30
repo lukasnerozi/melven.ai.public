@@ -1,0 +1,24 @@
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+Switch Model
+
+  Search:
+          ────────────────────
+
+  Gemini Neon
+> Gemini Carbon     (current · 400000)
+  Gemini Helium
+  Gemini Hydrogen
+  Orchestrator
+  Claude Opus 5.5
+  Claude Sonnet 5.5
+
+  Effort  ◂        ●━━━━━━━━━━━━━━●━━━━━━━━━━━━━━◉        ▸
+                  low          medium          high
+            Deeper reasoning for complex problems — slower but stronger
+
+  Context  overridden by AGY_CLI_AUTO_COMPACT_OVERRIDE=400K (400000)
+
+Keyboard: ↑/↓ Navigate  ←/→ Effort  enter Select  esc Go Back
+esc to cancel                                     auto · Gemini Carbon · high

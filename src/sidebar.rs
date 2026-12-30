@@ -79,6 +79,11 @@ impl Side {
         }
     }
 
+    /// Um projeto está aberto; sem ele, é a tela inicial.
+    pub fn open(&self) -> bool {
+        self.project.is_some()
+    }
+
     pub fn sort(&self) -> Sort {
         self.saved.sort
     }
@@ -156,11 +161,13 @@ impl Side {
 struct Row {
     t: f32,
     el: AnyElement,
+    /// as que vêm logo embaixo, presas a ela: quem está na ligação
+    under: Vec<Row>,
 }
 
 impl Row {
     fn new(t: f32, el: impl IntoElement) -> Self {
-        Self { t, el: el.into_any_element() }
+        Self { t, el: el.into_any_element(), under: vec![] }
     }
 
     /// Encolhe na altura e nos lados, e some, como um zoom para trás.
@@ -271,7 +278,7 @@ pub fn small_button(id: ElementId, glyph: &str, d: &ds::Ds) -> Stateful<Div> {
 impl MelvenApp {
     /// A pasta em que a tela está: a da conversa aberta ou, numa sala vazia, a do projeto.
     pub fn folder(&self) -> Option<String> {
-        self.current.as_deref().and_then(|id| self.store.get(id)).map(|c| c.cwd.clone()).or_else(|| self.side.project.clone())
+        self.current.as_deref().and_then(|id| self.store.head(id)).map(|c| c.cwd.clone()).or_else(|| self.side.project.clone())
     }
 
     /// Os projetos na sidebar.
@@ -300,7 +307,7 @@ impl MelvenApp {
         self.home.confirm = None;
         self.close_room(cx);
         self.side.project = Some(path.into());
-        let last = self.store.in_project(path).into_iter().find(|c| !c.items.is_empty()).map(|c| c.id.clone());
+        let last = self.store.in_project(path).into_iter().find(|c| !c.empty()).map(|c| c.id.clone());
         match last {
             Some(id) => self.switch_chat(Some(id), window, cx),
             None => self.new_chat(path, window, cx),
@@ -343,7 +350,7 @@ impl MelvenApp {
         self.tip_over = None;
         self.side.take_out(path);
         // a conversa aberta era dele: volta para uma do projeto principal
-        let here = self.current.as_deref().and_then(|id| self.store.get(id)).is_some_and(|c| c.cwd == path);
+        let here = self.current.as_deref().and_then(|id| self.store.head(id)).is_some_and(|c| c.cwd == path);
         let theirs = self.room.open().is_some_and(|r| r.project == path);
         if (theirs || here && !self.room.on())
             && let Some(main) = self.side.project.clone()
@@ -378,7 +385,9 @@ impl MelvenApp {
         div().flex().flex_none().items_center().justify_center().size(px(16.)).child(match sign {
             Sign::Wait => dot(rgb(WAIT).into()),
             Sign::Done => dot(rgb(DONE).into()),
-            Sign::Work => icon("spinner", 14., d.text_secondary).into_any_element(),
+            Sign::Work => icon("spinner", 14., d.text_secondary)
+                .with_animation("sign-work", ds::spin(), |i, t| i.with_transformation(Transformation::rotate(radians(t * std::f32::consts::TAU))))
+                .into_any_element(),
             Sign::Service => services::dot(services::green(&d)).into_any_element(),
         })
     }
@@ -387,7 +396,7 @@ impl MelvenApp {
     pub fn leave(&mut self, id: &str) {
         self.leaving.retain(|g| g.id != id && self.fx.smooth(&row_key(&g.id), false, ROW_MS).is_some());
         // uma vazia nem estava na lista (ou dá lugar a outra igual)
-        let Some(chat) = self.store.get(id).filter(|c| !c.items.is_empty()) else { return };
+        let Some(chat) = self.store.head(id).filter(|c| !c.empty()) else { return };
         let den = self.room.all().find(|(_, pets)| pets.iter().any(|p| p.chat == id));
         let here = den.filter(|(d, _)| self.side.paths().contains(&d.project.as_str()));
         let (project, room, at) = match here {
@@ -409,7 +418,7 @@ impl MelvenApp {
         self.store
             .in_project(path)
             .into_iter()
-            .filter(|c| !c.items.is_empty() || current(c))
+            .filter(|c| !c.empty() || current(c))
             .filter(|c| self.room.owner(&c.id).is_none_or(|r| r.project != path))
             .collect()
     }
@@ -418,16 +427,22 @@ impl MelvenApp {
         let d = ds(cx);
         let on = self.current.as_deref() == Some(&c.id) && !self.room.on();
         let over = self.chat_over.as_deref() == Some(&c.id);
-        let choosing = c.items.is_empty() && !c.picked;
+        let choosing = c.empty() && !c.picked;
         let t = self.fx.smooth(&row_key(&c.id), true, ROW_MS).unwrap_or(1.);
         let (open, menu, hover, gone) = (c.id.clone(), c.id.clone(), c.id.clone(), c.id.clone());
         let small = |text: String| div().flex_none().max_w(px(90.)).truncate().text_color(d.text_secondary).child(text);
         let place = self.store.project(&c.cwd).filter(|p| p.path != project).map(|p| p.name.clone());
-        let place = if self.voices.contains(&c.id) { Some("On a call".into()) } else { place };
-        let logo = if choosing { icon("chat", 14., d.text_secondary).into_any_element() } else { agent_logo_side(&c.agent, on, &d) };
+        let call = self.in_call(&c.id);
+        // numa sala em ligação, a linha é de quem está nela: o rosto, e o clique leva à sala
+        let caller = call && nested;
+        let logo = if caller {
+            self.call_avatar(&c.id, &d).ml(px(-3.)).mr(px(-3.)).into_any_element()
+        } else if choosing { icon("chat", 14., d.text_secondary).into_any_element() } else { agent_logo_side(&c.agent, on, &d) };
         let id = ElementId::Name(format!("chat-{project}-{}", c.id).into());
         let el = line(id, if nested { 39. } else { 19. }, on, &d)
-            .on_click(cx.listener(move |this, _, window, cx| this.open_listed(open.clone(), window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if caller { this.open_caller(&open, window, cx) } else { this.open_listed(open.clone(), window, cx) }
+            }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 this.open_side_menu(What::Chat(menu.clone()), true, e.position, cx)
             }))
@@ -442,8 +457,11 @@ impl MelvenApp {
             .child(div().flex().flex_none().w(px(16.)).justify_center().child(logo))
             .child(div().flex_1().min_w_0().truncate().child(c.name()))
             .children(place.map(small))
+            .children(caller.then(|| self.ear_button(&c.id, cx)))
+            .when(call && !nested, |s| s.child(icon("sound", 14., d.success)))
             .map(|row| {
-                if over {
+                // na ligação, o lugar é do microfone: apagar ali seria um clique errado
+                if over && !call {
                     row.child(
                         ds::icon_button(("delchat", 0usize), "close", true, &d)
                             .mr(px(-5.))
@@ -490,15 +508,35 @@ impl MelvenApp {
             .child(div().min_w_0().truncate().child(den.name.clone()))
             .child(faces(pets, 12., |p| on || current.as_ref() == Some(&p.chat), &d))
             .child(div().flex_1())
-            .when(call, |s| s.child(div().flex_none().text_color(d.text_secondary).child("On a call")))
+            .when(call, |s| s.child(icon("sound", 14., d.success)))
             .children(sign.map(|s| self.render_sign(s, cx)));
         Row::new(1., el)
     }
 
+    /// A sala à vista, a da conversa aberta e a da ligação.
+    fn room_used(&self, den: &Den, pets: &[room::Pet]) -> bool {
+        self.room.open().is_some_and(|r| r.id == den.id) || pets.iter().any(|p| self.current.as_ref() == Some(&p.chat) || self.in_call(&p.chat))
+    }
+
+    /// Embaixo de uma conversa em ligação: o agente e você.
+    fn call_rows(&self, c: &Chat, cx: &mut Context<Self>) -> Vec<Row> {
+        if !self.in_call(&c.id) {
+            return vec![];
+        }
+        let d = ds(cx);
+        let id = c.id.clone();
+        let agent = line(ElementId::Name(format!("caller-{id}").into()), 40., false, &d)
+            .on_click(cx.listener(move |this, _, window, cx| this.open_caller(&id, window, cx)))
+            .child(self.call_avatar(&c.id, &d))
+            .child(div().flex_1().min_w_0().truncate().child(ds::agent_name(&c.agent).to_string()))
+            .child(self.ear_button(&c.id, cx));
+        let you = self.call_you(&[&c.id], (40., 8.), &d).id(ElementId::Name(format!("caller-you-{}", c.id).into()));
+        vec![Row::new(1., agent), Row::new(1., you)]
+    }
+
     /// As conversas de uma sala aparecem embaixo dela se ela está em uso, ou se são poucas salas.
     fn unfolded(&self, den: &Den, pets: &[room::Pet]) -> bool {
-        let used = self.room.open().is_some_and(|r| r.id == den.id) || pets.iter().any(|p| self.current.as_ref() == Some(&p.chat));
-        used || self.room.all().filter(|(d, _)| d.project == den.project).count() < ROOMS
+        self.room_used(den, pets) || self.room.all().filter(|(d, _)| d.project == den.project).count() < ROOMS
     }
 
     /// "Show 3 more rooms" e "Show less".
@@ -521,20 +559,20 @@ impl MelvenApp {
         let mut out: Vec<AnyElement> = vec![];
         let mut tall = 0.;
         let mut push = |out: &mut Vec<AnyElement>, rows: Vec<Row>| {
-            for r in rows {
-                tall += ROW * r.t;
-                out.push(r.into_element());
+            for mut r in rows {
+                let under = std::mem::take(&mut r.under);
+                for r in std::iter::once(r).chain(under) {
+                    tall += ROW * r.t;
+                    out.push(r.into_element());
+                }
             }
         };
         let rooms: Vec<_> = self.room.all().filter(|(d, _)| d.project == path).collect();
         let key = format!("rooms:{path}");
         let all = self.side.more.contains(&key);
-        let used = |den: &Den, pets: &[room::Pet]| {
-            self.room.open().is_some_and(|r| r.id == den.id) || pets.iter().any(|p| self.current.as_ref() == Some(&p.chat))
-        };
         let mut hidden = 0;
         for (i, (den, pets)) in rooms.iter().enumerate() {
-            if i >= ROOMS && !all && !used(den, pets) {
+            if i >= ROOMS && !all && !self.room_used(den, pets) {
                 hidden += 1;
                 continue;
             }
@@ -543,8 +581,13 @@ impl MelvenApp {
                 continue;
             }
             let mut rows: Vec<Row> =
-                pets.iter().filter_map(|p| self.store.get(&p.chat)).map(|c| self.chat_row(c, true, path, cx)).collect();
+                pets.iter().filter_map(|p| self.store.head(&p.chat)).map(|c| self.chat_row(c, true, path, cx)).collect();
             self.with_leaving(&mut rows, path, Some(&den.id), cx);
+            let on: Vec<&str> = pets.iter().map(|p| p.chat.as_str()).filter(|c| self.in_call(c)).collect();
+            if !on.is_empty() {
+                let you = self.call_you(&on, (36., 5.), &d).id(ElementId::Name(format!("caller-you-{}", den.id).into()));
+                rows.push(Row::new(1., you));
+            }
             let inner: f32 = rows.iter().map(|r| ROW * r.t).sum();
             let mut group = vec![];
             push(&mut group, rows);
@@ -568,9 +611,9 @@ impl MelvenApp {
         let all = self.side.more.contains(&key);
         let chats = self.loose(path);
         let many = chats.len() > CHATS + 1;
-        let shown = |i: usize, c: &Chat| !many || all || i < CHATS || self.current.as_ref() == Some(&c.id);
+        let shown = |i: usize, c: &Chat| !many || all || i < CHATS || self.current.as_ref() == Some(&c.id) || self.in_call(&c.id);
         let left = chats.iter().enumerate().filter(|(i, c)| !shown(*i, c)).count();
-        let mut rows: Vec<Row> = chats.iter().enumerate().filter(|(i, c)| shown(*i, c)).map(|(_, c)| self.chat_row(c, false, path, cx)).collect();
+        let mut rows: Vec<Row> = chats.iter().enumerate().filter(|(i, c)| shown(*i, c)).map(|(_, c)| Row { under: self.call_rows(c, cx), ..self.chat_row(c, false, path, cx) }).collect();
         self.with_leaving(&mut rows, path, None, cx);
         if many && (left > 0 || all) {
             rows.push(self.more_row(key, left, "chat", cx));
@@ -588,6 +631,7 @@ impl MelvenApp {
         let d = ds(cx);
         let (p1, p2) = (path.to_string(), path.to_string());
         let id = |what: &str| format!("{what}-{path}");
+        let name = ds::cut(name, 24);
         let room = small_button(ElementId::Name(id("newroom").into()), "petsplus", &d).on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             this.tip_over = None;
@@ -714,6 +758,7 @@ impl MelvenApp {
             .children(title)
             .child(list)
             .child(self.render_side_add(main, cx))
+            .children(self.render_calling(cx))
             .into_any_element()
     }
 
@@ -831,9 +876,10 @@ impl MelvenApp {
             let free: Vec<&Project> = self.store.projects_in(&main.workspace).into_iter().filter(|p| !here.contains(&p.path.as_str())).collect();
             let mut items = div().id("side-add-list").v_flex().max_h(px(320.)).overflow_y_scroll();
             let none = free.is_empty();
+            let stats = self.store.chat_stats();
             for (i, p) in free.into_iter().enumerate() {
                 let path = p.path.clone();
-                let n = self.store.in_project(&p.path).into_iter().filter(|c| !c.items.is_empty()).count();
+                let n = stats.get(p.path.as_str()).map_or(0, |s| s.0);
                 items = items.child(
                     crate::menu_item(("side-add", i), &d)
                         .flex_none()
@@ -853,7 +899,7 @@ impl MelvenApp {
                 .bottom(px(40. - 4. * (1. - t)))
                 .opacity(t)
                 .when(!none, |s| {
-                    s.child(menu::note(format!("Work next to {}", main.name), &d).px(px(8.)).pt(px(4.)).pb(px(4.))).child(items).child(menu::rule(&d))
+                    s.child(menu::note(format!("Work next to {}", main.name), &d).truncate().px(px(8.)).pt(px(4.)).pb(px(4.))).child(items).child(menu::rule(&d))
                 })
                 .child(crate::menu_item("side-add-new", &d).child(icon("folderplus", 16., d.icon_default)).child("New project").on_click(cx.listener(
                     |this, _, window, cx| {
@@ -891,19 +937,19 @@ impl MelvenApp {
             list = list.child(
                 round(("rail-room", i).into(), false)
                     .child(icon("pets", 16., d.icon_default))
-                    .map(|el| self.tip(el, &format!("rail-{id}"), den.name.clone(), ds::Side::Right, cx))
+                    .map(|el| self.tip(el, &format!("rail-{id}"), ds::cut(&den.name, 40), ds::Side::Right, cx))
                     .on_click(cx.listener(move |this, _, window, cx| this.enter_room(&id, window, cx))),
             );
         }
         for (i, c) in paths.iter().flat_map(|p| self.store.in_project(p)).enumerate() {
             let current = self.current.as_deref() == Some(c.id.as_str());
-            if c.items.is_empty() && !current {
+            if c.empty() && !current {
                 continue;
             }
-            let title = c.name();
+            let title = ds::cut(&c.name(), 40);
             let tip = if self.running.contains_key(&c.id) { format!("{title} (Working)") } else { title };
             let id = c.id.clone();
-            let glyph = if c.items.is_empty() && !c.picked {
+            let glyph = if c.empty() && !c.picked {
                 icon("chat", 16., d.icon_default).into_any_element()
             } else {
                 ds::agent_logo(&c.agent, true, &d)

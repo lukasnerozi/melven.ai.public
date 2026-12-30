@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const WIDTH: f32 = 208.;
 
@@ -25,9 +26,16 @@ pub(super) struct Menu {
     at: Point<Pixels>,
 }
 
+/// O nome da linha de um arquivo que ainda não existe. Nenhum arquivo do disco pode ter este nome.
+const UNBORN: &str = "\0";
+/// O tempo de a pasta terminar de abrir (o `slide` dela).
+const OPENING: Duration = Duration::from_millis(300);
+
 /// A linha que virou campo de texto.
 pub(super) struct Naming {
     pub path: PathBuf,
+    /// arquivo novo, e não a troca de um nome: embaixo de qual arquivo a linha fica, ou no alto da pasta
+    pub making: Option<Option<PathBuf>>,
     pub input: Entity<InputState>,
     _typing: Subscription,
 }
@@ -76,6 +84,13 @@ fn spot(dir: &Path, name: &str) -> Result<PathBuf, String> {
 pub(crate) fn new_folder(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let to = spot(dir, name)?;
     std::fs::create_dir(&to).map_err(|e| format!("Could not create the folder: {}", why(&e)))?;
+    Ok(to)
+}
+
+pub(crate) fn new_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let to = spot(dir, name)?;
+    // falha se alguém criou o mesmo nome neste instante
+    std::fs::File::create_new(&to).map_err(|e| format!("Could not create the file: {}", why(&e)))?;
     Ok(to)
 }
 
@@ -248,6 +263,46 @@ impl MelvenApp {
 
     fn start_naming(&mut self, path: PathBuf, dir: bool, window: &mut Window, cx: &mut Context<Self>) {
         let name = name_of(&path);
+        self.name_line(path, name, dir, None, window, cx);
+    }
+
+    /// "New file": uma linha vazia na pasta, à espera do nome. Num arquivo, a linha fica embaixo dele.
+    fn start_making(&mut self, m: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        let (dir, after) = if m.dir { (m.path, None) } else { (m.path.parent().unwrap_or(&m.path).to_path_buf(), Some(m.path)) };
+        let top = self.files.roots.len() < 2 && dir == self.files.root;
+        let root = self.files.roots.iter().any(|(r, _)| *r == dir);
+        if top || if root { !self.files.shut.contains(&dir) } else { self.files.expanded.contains(&dir) } {
+            return self.make_line(&dir, after, window, cx);
+        }
+        self.toggle_dir(dir.clone(), cx);
+        // o campo só entra com a pasta já aberta: escondido, ele perderia o cursor
+        cx.spawn_in(window, async move |this, cx| {
+            smol::Timer::after(OPENING).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.files.holds(&dir) && this.files.acts.naming.is_none() {
+                    this.make_line(&dir, after, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn make_line(&mut self, dir: &Path, after: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let path = dir.join(UNBORN);
+        self.name_line(path.clone(), String::new(), false, Some(after), window, cx);
+        // fora da vista, a linha não é desenhada
+        let f = &self.files;
+        let (from, room) = (-f32::from(f.tree_scroll.offset().y), f32::from(f.tree_scroll.bounds().size.height));
+        if let Some(row) = f.rows(&self.fx).0.iter().find(|r| r.entry.path == path)
+            && (row.y < from || row.y + super::ROW > from + room)
+        {
+            let to = if row.y < from { row.y } else { row.y + 1.5 * super::ROW - room };
+            f.tree_glide.jump(to.max(0.));
+            f.tree_scroll.set_offset(point(px(0.), px(-to.max(0.))));
+        }
+    }
+
+    fn name_line(&mut self, path: PathBuf, name: String, dir: bool, making: Option<Option<PathBuf>>, window: &mut Window, cx: &mut Context<Self>) {
         // seleciona só o nome, para a extensão ficar
         let stem = match Path::new(&name).file_stem() {
             Some(s) if !dir => s.to_string_lossy().len(),
@@ -272,7 +327,7 @@ impl MelvenApp {
             _ => {}
         });
         self.files.acts.note = None;
-        self.files.acts.naming = Some(Naming { path, input, _typing });
+        self.files.acts.naming = Some(Naming { path, making, input, _typing });
         cx.notify();
     }
 
@@ -286,6 +341,9 @@ impl MelvenApp {
     fn finish_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(n) = &self.files.acts.naming else { return };
         let (old, name) = (n.path.clone(), n.input.read(cx).value().trim().to_string());
+        if n.making.is_some() {
+            return self.finish_making(old.parent().unwrap_or(&old).to_path_buf(), &name, window, cx);
+        }
         if name == name_of(&old) {
             return self.stop_naming(window, cx);
         }
@@ -295,6 +353,30 @@ impl MelvenApp {
                 self.files_renamed(&old, &new, window, cx);
                 if name.starts_with('.') && !super::hidden() {
                     self.files.acts.note = Some(format!("Renamed to “{name}”. To see it here, right-click the list and turn on “Show hidden files”."));
+                }
+            }
+            // continua no campo, para corrigir
+            Err(e) => self.files.acts.note = Some(e),
+        }
+        cx.notify();
+    }
+
+    /// Cria o arquivo e já o abre para escrever. Sem nome, desiste.
+    fn finish_making(&mut self, dir: PathBuf, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if name.is_empty() {
+            return self.stop_naming(window, cx);
+        }
+        match new_file(&dir, name) {
+            Ok(path) => {
+                self.stop_naming(window, cx);
+                self.files.children.insert(dir.clone(), list(&dir, super::hidden()));
+                self.files.watch = None;
+                self.open_file(path.clone(), window, cx);
+                if let Some(o) = self.files.get(&path) {
+                    o.fresh = true;
+                }
+                if name.starts_with('.') && !super::hidden() {
+                    self.files.acts.note = Some(format!("Created “{name}”. To see it here, right-click the list and turn on “Show hidden files”."));
                 }
             }
             // continua no campo, para corrigir
@@ -436,6 +518,9 @@ impl MelvenApp {
         let _shade = faded(t);
         type Act = fn(&mut MelvenApp, Menu, &mut Window, &mut Context<MelvenApp>);
         let mut items: Vec<(&'static str, &'static str, bool, Act)> = vec![];
+        if !menu.file {
+            items.push(("New file", "fileplus", true, |this, m, window, cx| this.start_making(m, window, cx)));
+        }
         if menu.file {
             items.push(("Format file", "list", true, |this, m, window, cx| this.format_file(m.path, window, cx)));
         } else if !menu.dir {
@@ -522,7 +607,7 @@ impl MelvenApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{moved, new_folder, paste, rename};
+    use super::{moved, new_file, new_folder, paste, rename};
     use std::fs;
     use std::path::Path;
 
@@ -541,6 +626,19 @@ mod tests {
         // um atalho quebrado também ocupa o nome
         std::os::unix::fs::symlink("nowhere", &a).unwrap();
         assert!(rename(&b, "a.txt").is_err());
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let made = new_file(tmp.path(), "ação.md").unwrap();
+        assert!(made == tmp.path().join("ação.md") && fs::read(&made).unwrap().is_empty());
+        fs::write(&made, "text").unwrap();
+        for bad in ["ação.md", "", "..", "a/b", "\0"] {
+            assert!(new_file(tmp.path(), bad).is_err(), "{bad}");
+        }
+        assert_eq!(fs::read_to_string(&made).unwrap(), "text");
+        assert!(new_file(&tmp.path().join("gone"), "x").is_err());
     }
 
     #[test]

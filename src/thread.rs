@@ -1,6 +1,7 @@
 //! A conversa aberta, numa view guardada: só se redesenha quando o app muda de verdade. Sem isto, cada
 //! imagem da página viva (60 por segundo) e cada tecla redesenhavam a conversa inteira.
 use crate::MelvenApp;
+use gpui_kit::base::TextSelection;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -18,11 +19,13 @@ impl Thread {
 
 impl Render for Thread {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // para copiar, o texto selecionado precisa continuar desenhado
+        let selection = TextSelection::has_selection(window, cx);
         let (thread, moving) = self
             .app
             .update(cx, |app, cx| {
                 let before = app.fx.take_busy();
-                let thread = app.render_thread(cx);
+                let thread = app.render_thread(selection, cx);
                 let moving = app.fx.take_busy();
                 if before || moving {
                     app.fx.keep_going();

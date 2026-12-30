@@ -1,5 +1,7 @@
 //! Eventos que os agentes mandam para a tela, e o Ollama, que conversa por HTTP.
 use serde_json::Value;
+use std::sync::{Arc, LazyLock, Mutex};
+use crate::cache::{Cache, Stamp, stamp};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use std::io::{BufRead, BufReader};
@@ -63,7 +65,7 @@ impl Ev {
 }
 
 pub struct Run {
-    pub history: Vec<Value>, // mensagens anteriores (só o Ollama usa)
+    pub history: std::sync::Arc<Vec<Value>>, // mensagens anteriores (só o Ollama usa)
     pub prompt: String,
     /// caminhos dos anexos
     pub files: Vec<String>,
@@ -136,47 +138,112 @@ fn cut_off(reason: &str, answered: bool) -> Option<&'static str> {
     }
 }
 
-/// Tira blocos <think>…</think> (fechados ou ainda abertos) do texto do modelo.
-fn strip_think(raw: &str) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some(i) = rest.find("<think>") {
-        out.push_str(&rest[..i]);
-        match rest[i..].find("</think>") {
-            Some(j) => rest = &rest[i + j + "</think>".len()..],
-            None => return out.trim_start().to_string(),
-        }
-    }
-    out.push_str(rest);
-    out.trim_start().to_string()
+/// Guarda apenas o prefixo de uma possível tag entre fragmentos do Ollama.
+#[derive(Default)]
+struct Answer {
+    text: String,
+    pending: String,
+    thinking: bool,
 }
 
-/// A mensagem como o Ollama espera: no chat ficam só os caminhos, e aqui eles viram imagens e texto.
-fn with_files(m: &Value, sees: bool) -> Value {
-    let mut m = m.clone();
-    let Some(files) = m.as_object_mut().and_then(|m| m.remove("files")) else { return m };
+impl Answer {
+    fn push(&mut self, chunk: &str) {
+        for ch in chunk.chars() {
+            if ch == '<' {
+                self.flush_pending();
+                self.pending.push(ch);
+            } else if self.pending.is_empty() {
+                if !self.thinking && (!self.text.is_empty() || !ch.is_whitespace()) {
+                    self.text.push(ch);
+                }
+            } else {
+                self.pending.push(ch);
+                let tag = if self.thinking { "</think>" } else { "<think>" };
+                if self.pending == tag {
+                    self.thinking = !self.thinking;
+                    self.pending.clear();
+                } else if !tag.starts_with(&self.pending) {
+                    self.flush_pending();
+                }
+            }
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        if !self.thinking {
+            self.text.push_str(&self.pending);
+        }
+        self.pending.clear();
+    }
+}
+
+type Encoded = Cache<(Stamp, Arc<str>)>;
+static IMAGES: LazyLock<Mutex<Encoded>> = LazyLock::new(|| Mutex::new(Cache::new(16 * 1024 * 1024)));
+
+fn encoded(path: &Path) -> Option<Arc<str>> {
+    let current = stamp(path)?;
+    if let Some((old, data)) = IMAGES.lock().ok()?.get(path)
+        && *old == current
+    {
+        return Some(data.clone());
+    }
+    let text: Arc<str> = BASE64_STANDARD.encode(std::fs::read(path).ok()?).into();
+    if stamp(path) == Some(current) {
+        IMAGES.lock().ok()?.put(path.into(), (current, text.clone()), text.len());
+    }
+    Some(text)
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Message<'a> {
+    Plain(&'a Value),
+    Attached {
+        #[serde(flatten)]
+        fields: Value,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Arc<str>>,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct Request<'a> {
+    model: &'a str,
+    messages: Vec<Message<'a>>,
+    stream: bool,
+    think: bool,
+    options: Value,
+}
+
+/// Só as mensagens com anexos mudam na transmissão.
+fn with_files(m: &Value, sees: bool) -> Message<'_> {
+    let Some(files) = m.get("files") else { return Message::Plain(m) };
+    let mut fields = m.clone();
+    if let Some(map) = fields.as_object_mut() {
+        map.remove("files");
+        map.remove("images");
+    }
     let mut content = m["content"].as_str().unwrap_or("").to_string();
-    let mut pictures = vec![];
+    let mut images = vec![];
     for file in files.as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
         let path = Path::new(file);
         if crate::attach::is_picture(path) {
-            // o arquivo pode ter sumido: a conversa continua sem ele
-            pictures.extend(std::fs::read(path).ok().filter(|_| sees).map(|b| Value::from(BASE64_STANDARD.encode(b))));
+            if sees { images.extend(encoded(path)); }
         } else if let Some(text) = crate::attach::read_text(path) {
             content.push_str(&format!("\n\nFile {}:\n{text}", path.file_name().unwrap_or_default().to_string_lossy()));
         }
     }
-    m["content"] = content.trim().into();
-    if !pictures.is_empty() {
-        m["images"] = pictures.into();
-    }
-    m
+    fields["content"] = content.trim().into();
+    Message::Attached { fields, images }
 }
 
 fn ollama(run: &Run, send: &dyn Fn(Ev)) {
+    if let Err(e) = crate::ollama::ensure() {
+        return send(Ev::Error(e));
+    }
     let model = match run.model.clone().or_else(|| ollama_models().into_iter().next()) {
         Some(m) => m,
-        None => return send(Ev::Error("Ollama isn't running or has no models (run: ollama serve)".into())),
+        None => return send(Ev::Error("There is no local model yet. Open the model menu, next to the message box, and download one.".into())),
     };
     send(Ev::Model(model.clone()));
     let mut asked = serde_json::json!({"role": "user", "content": run.prompt});
@@ -188,20 +255,20 @@ fn ollama(run: &Run, send: &dyn Fn(Ev)) {
     if picture(&asked) && !sees {
         return send(Ev::Error(format!("{model} can't see images. Choose a model with vision and send it again.")));
     }
-    let messages: Vec<Value> = run.history.iter().chain([&asked]).map(|m| with_files(m, sees)).collect();
+    let messages = run.history.iter().chain([&asked]).map(|m| with_files(m, sees)).collect();
     let think = run.think && can(&model, "thinking");
     if run.think && !think {
         send(Ev::Info("This model answers without thinking first".into()));
     }
-    let resp = ureq::post(&format!("{}/api/chat", ollama_host())).send_json(serde_json::json!({
-        "model": model, "messages": messages, "stream": true, "think": think, "options": {"num_ctx": OLLAMA_WINDOW},
-    }));
+    let resp = ureq::post(&format!("{}/api/chat", ollama_host())).send_json(Request {
+        model: &model, messages, stream: true, think, options: serde_json::json!({"num_ctx": OLLAMA_WINDOW}),
+    });
     let resp = match resp {
         Ok(r) => r,
         Err(e) => return send(Ev::Error(format!("Ollama: {e}"))),
     };
     send(Ev::Block);
-    let (mut raw, mut shown) = (String::new(), 0usize);
+    let mut answer = Answer::default();
     for line in BufReader::new(resp.into_reader()).lines().map_while(Result::ok) {
         if run.stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
@@ -213,17 +280,19 @@ fn ollama(run: &Run, send: &dyn Fn(Ev)) {
         if o["message"]["thinking"].as_str().is_some_and(|t| !t.is_empty()) {
             send(Ev::Status("Thinking".into()));
         }
-        raw.push_str(o["message"]["content"].as_str().unwrap_or(""));
-        let visible = strip_think(&raw);
-        if visible.len() > shown && visible.is_char_boundary(shown) {
-            send(Ev::Text(visible[shown..].to_string()));
-            shown = visible.len();
-        } else if raw.contains("<think>") && shown == 0 {
+        let shown = answer.text.len();
+        answer.push(o["message"]["content"].as_str().unwrap_or(""));
+        if o["done"] == true {
+            answer.flush_pending();
+        }
+        if answer.text.len() > shown {
+            send(Ev::Text(answer.text[shown..].to_string()));
+        } else if answer.thinking && shown == 0 {
             send(Ev::Status("Thinking".into()));
         }
         if o["done"] == true {
             send(Ev::Context(o["prompt_eval_count"].as_u64().unwrap_or(0) + o["eval_count"].as_u64().unwrap_or(0)));
-            if let Some(why) = cut_off(o["done_reason"].as_str().unwrap_or(""), !visible.trim().is_empty()) {
+            if let Some(why) = cut_off(o["done_reason"].as_str().unwrap_or(""), !answer.text.is_empty()) {
                 send(Ev::Info(why.into()));
             }
             let n = o["eval_count"].as_f64().unwrap_or(0.0);
@@ -233,9 +302,14 @@ fn ollama(run: &Run, send: &dyn Fn(Ev)) {
             }
         }
     }
+    let shown = answer.text.len();
+    answer.flush_pending();
+    if answer.text.len() > shown {
+        send(Ev::Text(answer.text[shown..].to_string()));
+    }
     send(Ev::History(asked));
-    let answer = strip_think(&raw);
-    if !answer.trim().is_empty() {
+    let answer = answer.text;
+    if !answer.is_empty() {
         send(Ev::History(serde_json::json!({"role": "assistant", "content": answer})));
     }
 }
@@ -261,12 +335,35 @@ pub fn model_options(agent: &str) -> Vec<(String, String)> {
                     .collect()
             })
             .unwrap_or_default(),
-        _ => ollama_models().into_iter().map(|m| (m.clone(), m)).collect(),
+        _ => {
+            // desligado, a lista viria vazia
+            let _ = crate::ollama::ensure();
+            ollama_models().into_iter().map(|m| (m.clone(), m)).collect()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn streamed_thoughts_never_reach_the_answer() {
+        for (raw, expected) in [
+            ("  <think>abc</think>  olá<think>🤫</think>! ", "olá! "),
+            ("<think>aberto</thi", ""),
+            ("  x <<think>a</think>y<th", "x <y<th"),
+            ("  <texto> 🦀", "<texto> 🦀"),
+        ] {
+            for (i, _) in raw.char_indices() {
+                let mut a = super::Answer::default();
+                a.push(&raw[..i]);
+                assert!(expected.starts_with(&a.text));
+                a.push(&raw[i..]);
+                a.flush_pending();
+                assert_eq!(a.text, expected);
+            }
+        }
+    }
+
     #[test]
     fn attachments_become_images_and_text() {
         let tmp = tempfile::tempdir().unwrap();
@@ -275,10 +372,33 @@ mod tests {
         std::fs::write(&b, "linha").unwrap();
         let m = serde_json::json!({"role": "user", "content": "oi", "files": [a, b, "/sumiu.png"]});
         let sent = serde_json::json!({"role": "user", "content": "oi\n\nFile b.txt:\nlinha", "images": ["YWJj"]});
-        assert_eq!(super::with_files(&m, true), sent);
-        assert!(super::with_files(&m, false).get("images").is_none());
+        assert_eq!(serde_json::to_value(super::with_files(&m, true)).unwrap(), sent);
+        assert!(serde_json::to_value(super::with_files(&m, false)).unwrap().get("images").is_none());
+        let before = super::encoded(&a).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&before, &super::encoded(&a).unwrap()));
+        std::fs::write(&a, "changed").unwrap();
+        assert_ne!(before, super::encoded(&a).unwrap());
         let plain = serde_json::json!({"role": "user", "content": "oi"});
-        assert_eq!(super::with_files(&plain, true), plain);
+        assert_eq!(serde_json::to_value(super::with_files(&plain, true)).unwrap(), plain);
+    }
+
+    #[test]
+    #[ignore = "mede a preparação do POST local sem inferência"]
+    fn measure_ollama() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("image.png");
+        std::fs::write(&path, vec![1u8; 1024 * 1024]).unwrap();
+        let mut history = vec![serde_json::json!({"role":"user", "content":"x".repeat(200)}); 10000];
+        for mode in ["text", "image", "cached"] {
+            if mode == "image" { history[0]["files"] = serde_json::json!([path]); }
+            let start = std::time::Instant::now();
+            let messages = history.iter().map(|m| super::with_files(m, true)).collect();
+            let request = super::Request { model: "test", messages, stream: true, think: false, options: serde_json::json!({}) };
+            let prep = start.elapsed();
+            let start = std::time::Instant::now();
+            let wire = serde_json::to_vec(&request).unwrap();
+            eprintln!("{mode}: prepare {prep:?}, encode {:?}, {} bytes, {}", start.elapsed(), wire.len(), crate::cache::memory());
+        }
     }
 
     #[test]

@@ -5,13 +5,16 @@ use gpui_kit::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
+thread_local! {
+    /// O evento que está passando é um passo de uma destas áreas: nenhuma outra pode segurá-lo de novo.
+    static OURS: Cell<bool> = const { Cell::new(false) };
+}
+
 #[derive(Default)]
 struct State {
     glide: Glide,
     /// há um quadro pedido
     moving: Cell<bool>,
-    /// o evento que está passando é um dos nossos passos
-    ours: Cell<bool>,
     area: Cell<Bounds<Pixels>>,
     modifiers: Cell<Modifiers>,
 }
@@ -23,15 +26,16 @@ pub struct Wheel(Rc<State>);
 impl Wheel {
     pub fn layer(&self) -> impl IntoElement + use<> {
         let me = self.clone();
-        canvas(|_, _, _| (), move |bounds, _, window, _| {
+        canvas(|bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal), move |bounds, spot, window, _| {
             me.0.area.set(bounds);
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 // o touchpad já vem contínuo: só os cliques da rodinha são segurados
                 let ScrollDelta::Lines(lines) = event.delta else { return };
-                if phase != DispatchPhase::Capture || me.0.ours.get() || lines.y == 0. || lines.x != 0. || event.modifiers.shift {
+                if phase != DispatchPhase::Capture || OURS.get() || lines.y == 0. || lines.x != 0. || event.modifiers.shift {
                     return;
                 }
-                if !me.0.area.get().contains(&event.position) {
+                // com um diálogo ou um menu por cima, a rodinha é dele
+                if !me.0.area.get().contains(&event.position) || !spot.should_handle_scroll(window) {
                     return;
                 }
                 cx.stop_propagation();
@@ -66,7 +70,7 @@ impl Wheel {
             let more = inside && g.step(g.to.get());
             let by = g.at.get() - from;
             if by != 0. {
-                self.0.ours.set(true);
+                OURS.set(true);
                 let event = ScrollEvent {
                     position,
                     delta: ScrollDelta::Lines(point(0., by / WHEEL_LINE)),
@@ -74,7 +78,7 @@ impl Wheel {
                     ..Default::default()
                 };
                 window.dispatch_event(PlatformInput::Scroll(event), cx);
-                self.0.ours.set(false);
+                OURS.set(false);
             }
             if more {
                 self.frame(window);

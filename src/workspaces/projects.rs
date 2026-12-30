@@ -32,18 +32,19 @@ impl MelvenApp {
     /// Os projetos do workspace aberto, na ordem da página.
     pub(super) fn project_cards(&self) -> Vec<ProjectCard<'_>> {
         let Some(ws) = self.workspace.as_deref() else { return vec![] };
+        let stats = self.store.chat_stats();
+        let mut rooms = std::collections::HashMap::new();
+        for (den, _) in self.room.all() {
+            *rooms.entry(den.project.as_str()).or_insert(0) += 1;
+        }
         let mut cards: Vec<_> = self
             .store
             .projects_in(ws)
             .into_iter()
             .map(|project| {
-                let chats: Vec<&Chat> = self.store.chats.iter().filter(|c| c.cwd == project.path && !c.items.is_empty()).collect();
-                ProjectCard {
-                    project,
-                    chats: chats.len(),
-                    rooms: self.room.all().filter(|(d, _)| d.project == project.path).count(),
-                    last: chats.iter().map(|c| c.updated).reduce(f64::max).unwrap_or(project.added),
-                }
+                let path = project.path.as_str();
+                let (chats, last) = stats.get(path).copied().unwrap_or((0, project.added));
+                ProjectCard { project, chats, rooms: rooms.get(path).copied().unwrap_or(0), last }
             })
             .collect();
         arrange(&mut cards, self.side.sort());
@@ -119,12 +120,13 @@ impl MelvenApp {
                 .m(px(-6.))
                 .v_flex()
                 .gap(px(14.));
+            let items = home::card_items(&self.store, self.room.all(), ws, LINES);
             for (n, pair) in cards.chunks(cols).enumerate() {
                 let mut row = div().h_flex().flex_none().gap(px(14.)).w_full();
                 for i in 0..cols {
                     let cell = div().flex_1().min_w_0();
                     row = row.child(match pair.get(i) {
-                        Some(card) => cell.child(self.project_card(n * cols + i, card, window, cx)),
+                        Some(card) => cell.child(self.project_card(n * cols + i, card, &items[card.project.path.as_str()], window, cx)),
                         None => cell.child(self.vacant(cx)),
                     });
                 }
@@ -137,8 +139,9 @@ impl MelvenApp {
 
     /// "4 projects · one chat is waiting for your answer"
     fn about(&self, workspace: &str) -> String {
-        let all = count(self.store.projects_in(workspace).len(), "project");
-        match self.news(|path| self.store.project(path).is_some_and(|p| p.workspace == workspace)) {
+        let paths: std::collections::HashSet<_> = self.store.projects_in(workspace).iter().map(|p| p.path.as_str()).collect();
+        let all = count(paths.len(), "project");
+        match self.news(|path| paths.contains(path)) {
             Some(news) => format!("{all} · {}", news.replacen("One", "one", 1)),
             None => all,
         }
@@ -170,7 +173,7 @@ impl MelvenApp {
     }
 
     /// O alto é o projeto, com a imagem e os bichinhos dele; embaixo, as últimas conversas e salas.
-    fn project_card(&self, i: usize, card: &ProjectCard, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn project_card(&self, i: usize, card: &ProjectCard, items: &home::CardItems, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let d = ds(cx);
         let p = card.project;
         let selected = self.lit(&home::project_row(&p.path));
@@ -182,7 +185,7 @@ impl MelvenApp {
         if card.rooms > 0 {
             holds.push(count(card.rooms, "room"));
         }
-        let (guests, more) = self.guests(|path| path == p.path);
+        let (guests, more) = self.guests_from(items.chats.iter().copied(), items.pets.iter().copied());
         let dot = d.text_subtle.opacity(0.5);
         let [p1, p2, p3, p4] = std::array::from_fn(|_| p.path.clone());
         let head = div()
@@ -231,8 +234,7 @@ impl MelvenApp {
                             ),
                     ),
             );
-        let mut last = home::recent(|path| path == p.path, &self.store, self.room.all(), "");
-        last.truncate(LINES);
+        let last = &items.recent;
         let list = div()
             .v_flex()
             .p(px(8.))

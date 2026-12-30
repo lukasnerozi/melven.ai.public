@@ -98,7 +98,7 @@ fn date(s: &str) -> Option<(&str, usize, u32, &str)> {
 }
 
 /// "2026-10-01" vira "Oct 1"; outros textos ficam como estão.
-fn label(s: &str) -> String {
+pub fn label(s: &str) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     match date(s) {
         Some((y, m, 0, _)) => format!("{} {y}", MONTHS[m - 1]),
@@ -246,7 +246,7 @@ fn show(v: f64, unit: &str, places: usize) -> String {
 }
 
 /// Casas decimais para distinguir valores nesta faixa.
-fn places(span: f64) -> usize {
+pub fn places(span: f64) -> usize {
     match span {
         s if s >= 20. => 0,
         s if s >= 5. => 1,
@@ -255,7 +255,7 @@ fn places(span: f64) -> usize {
     }
 }
 
-fn color(i: usize) -> Hsla {
+pub fn color(i: usize) -> Hsla {
     rgb([0xf0964a, 0x5b8def, 0x4fb8a0, 0xc084fc, 0xe0709a, 0xd4b84a, 0x7fb2d9, 0x9a9a9a][i % 8]).into()
 }
 

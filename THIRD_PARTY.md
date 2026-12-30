@@ -585,12 +585,12 @@ Melven uses 611 open source libraries, plus the fonts and icons below. Each one 
 | [yeslogic-fontconfig-sys 6.0.2](https://github.com/yeslogic/fontconfig-rs) | MIT |
 | [yoke 0.8.4](https://github.com/unicode-org/icu4x) | Unicode-3.0 |
 | [yoke-derive 0.8.4](https://github.com/unicode-org/icu4x) | Unicode-3.0 |
-| [zbus 5.19.0](https://github.com/z-galaxy/zbus/) | MIT |
-| [zbus 6.8.0](https://github.com/z-galaxy/zbus/) | MIT |
+| [zbus 5.19.1](https://github.com/z-galaxy/zbus/) | MIT |
+| [zbus 6.9.0](https://github.com/z-galaxy/zbus/) | MIT |
 | [zbus-lockstep 0.5.2](https://github.com/luukvanderduim/zbus-lockstep) | MIT |
 | [zbus-lockstep-macros 0.5.2](https://github.com/luukvanderduim/zbus-lockstep) | MIT |
-| [zbus_macros 5.19.0](https://github.com/z-galaxy/zbus/) | MIT |
-| [zbus_macros 6.8.0](https://github.com/z-galaxy/zbus/) | MIT |
+| [zbus_macros 5.19.2](https://github.com/z-galaxy/zbus/) | MIT |
+| [zbus_macros 6.9.0](https://github.com/z-galaxy/zbus/) | MIT |
 | [zbus_names 4.3.5](https://github.com/z-galaxy/zbus/) | MIT |
 | [zbus_utils 6.2.0](https://github.com/z-galaxy/zbus/) | MIT |
 | [zbus_xml 5.2.1](https://github.com/z-galaxy/zbus/) | MIT |
@@ -18247,7 +18247,7 @@ SOFTWARE.
 
 </details>
 
-<details><summary>zbus 5.19.0, zbus 6.8.0, zbus_macros 5.19.0, zbus_macros 6.8.0, zbus_names 4.3.5, zbus_utils 6.2.0, zbus_xml 5.2.1, zvariant 5.15.1, zvariant_derive 5.15.1</summary>
+<details><summary>zbus 5.19.1, zbus 6.9.0, zbus_macros 5.19.2, zbus_macros 6.9.0, zbus_names 4.3.5, zbus_utils 6.2.0, zbus_xml 5.2.1, zvariant 5.15.1, zvariant_derive 5.15.1</summary>
 
 ~~~text
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors

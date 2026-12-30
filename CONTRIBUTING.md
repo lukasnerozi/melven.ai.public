@@ -4,7 +4,7 @@ Bug reports and small fixes are welcome. For a new feature, open an issue first,
 
 ## Build and test
 
-You need Rust 1.100 or newer, `git`, `tmux` and the development files of `libxkbcommon` and `fontconfig`.
+You need Rust 1.100 or newer, `git` and the development files of `libxkbcommon` and `fontconfig`.
 
 ```sh
 cargo build
@@ -28,8 +28,9 @@ To build with X11 support, add `--features x11`. It also needs the development f
 | Path | What it holds |
 | --- | --- |
 | `src/main.rs` | The window, the chats and the messages |
-| `src/term.rs` | The agents, each one in a hidden `tmux` terminal |
+| `src/term.rs` | The agents, each one in a hidden terminal (`src/pty.rs`) |
 | `src/backend.rs` | Ollama and the list of models |
+| `src/opencode.rs` | OpenCode, over the Agent Client Protocol |
 | `src/store.rs` | Chats, projects and workspaces on disk |
 | `src/files/`, `src/changes/` | The files, Git and terminal panel |
 | `src/live.rs` | The browser panel |

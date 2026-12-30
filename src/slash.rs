@@ -35,7 +35,7 @@ fn commands(agent: &str, own: &[(String, String)]) -> Vec<Cmd> {
         "gemini" => "voice live",
         _ => "voice",
     };
-    if agent != "ollama" {
+    if !["ollama", "opencode"].contains(&agent) {
         list.push(Cmd { name: voice.into(), desc: format!("Talk to {}", crate::ds::agent_name(agent)), local: false });
     }
     // sair e limpar são do app: fechar o chat ou abrir outro
@@ -151,7 +151,7 @@ impl MelvenApp {
             "agent" => {
                 if let Some(id) = self.current.clone()
                     && let Some(c) = self.store.get_mut(&id)
-                    && c.items.is_empty()
+                    && c.empty()
                 {
                     c.picked = false;
                 }

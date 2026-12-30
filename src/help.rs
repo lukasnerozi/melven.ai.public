@@ -76,6 +76,22 @@ const TOPICS: &[Topic] = &[
         ],
     },
     Topic {
+        group: "", icon: "dash", name: "Overview", go: None,
+        title: "Make your Overview",
+        lead: "The Overview is a page you build by asking. Say what you want to see, and an agent makes the card.",
+        parts: &[
+            Part { title: "Make a card", steps: &[
+                "Open *Overview*, above *Recent*, and say what you want: a goal, your spending, how much of each agent you have used.",
+                "Look at the preview and ask for changes until you like it.",
+                "Click *Add card*.",
+            ], ..NONE },
+            Part { title: "Your numbers", text: "Type them in *Values*. They stay on this computer: the agent gets the names of the rows, not the numbers. What you write in the conversation does go to the agent.", ..NONE },
+            Part { title: "Prices", text: "Ask for the dollar, Bitcoin or a stock and the card gets the price from AwesomeAPI or brapi. Most stocks need a free brapi key, typed in *Values*. Anything else, the agent chosen in the card's window looks up on the web when you click refresh. Only the name of the asset leaves this computer.", ..NONE },
+            Part { title: "Over time", text: "Ask for a chart over time and pick two weeks, three months or a year. The past of a total uses the amounts you have today, so it doesn't count what you bought or sold.", ..NONE },
+            Part { title: "What it uses", text: "Making or changing a card uses a little of the agent's plan, and so does a price an agent looks up. Looking at the page doesn't.", ..NONE },
+        ],
+    },
+    Topic {
         group: "", icon: "grid", name: "Workspaces and projects", go: None,
         title: "Workspaces and projects",
         lead: "A workspace groups projects that belong together, like a client or a product. A project is a folder on your computer, and it keeps its own chats and rooms.",
@@ -127,7 +143,10 @@ const TOPICS: &[Topic] = &[
                 "Wait for *Listening*. The first time takes a few seconds, while the call connects.",
                 "Speak, and let go when you finish. The agent answers out loud.",
             ], keys: &[("Hold to talk to the first to the fifth", "Ctrl 1 … 5")], ..NONE },
-            Part { title: "In a chat: start a call", text: "Type the command of the agent in the message box. While the call is on, the microphone button mutes you and the *×* ends it.", photo: Some(Photo::Call), keys: &[("Claude", "/voice call"), ("Antigravity", "/voice live"), ("Codex", "/voice")], ..NONE },
+            Part { title: "In a room: choose who hears you", text: "In the list, each agent on the call has its own microphone. Click it so that agent stops hearing you, or hears you again; the others stay as they are. With more than one listening, all of them may answer, one at a time. While you hold Ctrl and a number, only that agent hears you, and the microphones go back when you let go.", ..NONE },
+            Part { title: "In a chat: start a call", text: "Click the sound waves next to the send button, or type the command of the agent. While the call is on, the microphone button mutes you and the red phone leaves the call.", photo: Some(Photo::Call), keys: &[("Claude", "/voice call"), ("Antigravity", "/voice live"), ("Codex", "/voice")], ..NONE },
+            Part { title: "Leaving the chat", text: "The call goes on when you open another screen. The list shows who is in it, with a green ring around who is speaking, and the panel at the bottom of the sidebar has *Mute* and *Leave*. Click a face or the name to go back. A room is a single call, so leaving it hangs up for everyone.", ..NONE },
+            Part { title: "One call at a time", text: "If you call someone else during a call, Melven asks first: bring both into the same room, or leave and start the new call.", ..NONE },
             Part { title: "Good to know", text: "With more than one agent on a call, they take turns to speak. Ollama has no voice of its own: write to it.", ..NONE },
         ],
     },
@@ -326,7 +345,7 @@ impl MelvenApp {
         let topic = &TOPICS[at];
         let motion = self.help.motion;
         // numa janela estreita as fotos encolhem junto
-        let wide = (f32::from(window.viewport_size().width) - 32. - SIDE - 2. * EDGE).clamp(200., WIDE);
+        let wide = (ds::inside(window).0 - 32. - SIDE - 2. * EDGE).clamp(200., WIDE);
         let page = div()
             .id(("help-page", self.help.turn))
             .track_scroll(&self.help.scroll)

@@ -1,6 +1,6 @@
 [package]
 name = "melven"
-version = "0.69.1"
+version = "0.88.9"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/lukasnerozi/melven.ai.public"
@@ -21,8 +21,13 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # já vêm com o image: abrem o JPEG do Chrome direto na ordem de cores do gpui
 zune-core = "0.5"
 zune-jpeg = "0.5"
-serde = { version = "1.0.230", features = ["derive"] }
+# já vêm com o gpui: abrem o .xlsx anexado a um cartão (um zip com XML dentro)
+flate2 = "1"
+roxmltree = "0.21"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
+# já vem com o gpui; confere o arquivo da versão nova
+sha2 = "0.11"
 smol = "2.0.2"
 tempfile = "3"
 toml = "1.2.3"

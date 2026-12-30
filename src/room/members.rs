@@ -27,13 +27,7 @@ pub struct Bring {
     to: Option<String>,
 }
 
-/// O começo de um texto, até `n` letras.
-pub(super) fn cut(text: &str, n: usize) -> String {
-    if text.chars().count() <= n {
-        return text.into();
-    }
-    format!("{}…", text.chars().take(n - 1).collect::<String>().trim_end())
-}
+pub(super) use crate::ds::cut;
 
 /// Põe as conversas na sala `to`, na ordem, tirando cada uma de onde estava. Para no limite.
 fn seat(dens: &mut [Den], to: &str, chats: &[(String, String)]) {
@@ -68,7 +62,7 @@ impl MelvenApp {
     /// O título de uma conversa e, se for de outro projeto que não o da sala, o nome dele.
     pub(super) fn chat_place(&self, c: &Chat, project: &str) -> String {
         match self.store.project(&c.cwd).filter(|p| p.path != project) {
-            Some(p) => format!("{} · {}", c.name(), p.name),
+            Some(p) => format!("{} · {}", c.name(), cut(&p.name, 24)),
             None => c.name(),
         }
     }
@@ -79,12 +73,12 @@ impl MelvenApp {
         let mut all = self.store.projects_in(&home.workspace);
         // o projeto da sala vem primeiro
         all.sort_by_key(|p| p.path != project);
-        let started = |c: &&Chat| !c.items.is_empty() || (c.picked && self.current.as_ref() == Some(&c.id));
+        let started = |c: &&Chat| !c.empty() || (c.picked && self.current.as_ref() == Some(&c.id));
         all.into_iter().map(|p| (p, self.store.in_project(&p.path).into_iter().filter(started).collect::<Vec<_>>())).filter(|(_, c)| !c.is_empty()).collect()
     }
 
     fn with_agents(&self, chats: &[String]) -> Vec<(String, String)> {
-        chats.iter().filter_map(|id| Some((id.clone(), self.store.get(id)?.agent.clone()))).collect()
+        chats.iter().filter_map(|id| Some((id.clone(), self.store.head(id)?.agent.clone()))).collect()
     }
 
     /// Leva uma conversa para uma sala; se ela já está em outra, pergunta antes.
@@ -107,19 +101,23 @@ impl MelvenApp {
         self.join(vec![chat.into()], den, window, cx);
     }
 
-    fn join(&mut self, chats: Vec<String>, den: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn join(&mut self, chats: Vec<String>, den: &str, window: &mut Window, cx: &mut Context<Self>) {
         // os lugares mudam: ninguém fica com o microfone aberto pelo número antigo
         self.talk_stop(true, cx);
         self.talk_stop(false, cx);
         let who = self.with_agents(&chats);
         self.room.change(|dens| seat(dens, den, &who));
+        // quem veio de uma sala em ligação leva a dele
+        if let Some(on) = chats.iter().find(|c| self.voices.contains(*c)) {
+            self.keep_one_call(on, cx);
+        }
         match chats.first() {
             Some(chat) => self.open_in_room(chat, den, window, cx),
             None => self.enter_room(den, window, cx),
         }
     }
 
-    fn open_in_room(&mut self, chat: &str, den: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_in_room(&mut self, chat: &str, den: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_room(den, window, cx);
         if let Some(i) = self.room.pets.iter().position(|p| p.chat == chat) {
             self.pick_pet(i, window, cx);
@@ -152,11 +150,16 @@ impl MelvenApp {
 
     /// A sala sai; as conversas continuam no projeto.
     pub fn delete_room(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((den, _)) = self.room.get(id) else { return };
+        let Some((den, pets)) = self.room.get(id) else { return };
+        let calls: Vec<String> = pets.iter().filter(|p| self.voices.contains(&p.chat)).map(|p| p.chat.clone()).collect();
         let (name, project, open) = (den.name.clone(), den.project.clone(), self.room.open().is_some_and(|d| d.id == id));
         self.talk_stop(true, cx);
         self.talk_stop(false, cx);
+        // sem a sala, os agentes dela seriam ligações separadas: fica só uma
         self.room.change(|dens| dens.retain(|d| d.id != id));
+        if let Some(keep) = calls.iter().find(|c| self.current.as_ref() == Some(c)).or(calls.first()) {
+            self.keep_one_call(keep, cx);
+        }
         // uma sala vazia não tinha conversa para continuar na tela
         if open && self.current.is_none() {
             self.open_project(&project, window, cx);
@@ -208,7 +211,7 @@ impl MelvenApp {
     /// Marca ou desmarca uma conversa da sala nova.
     fn toggle_pick(&mut self, chat: &str, cx: &mut Context<Self>) {
         let old = self.pet_of(chat);
-        let Some(agent) = self.store.get(chat).map(|c| c.agent.clone()) else { return };
+        let Some(agent) = self.store.head(chat).map(|c| c.agent.clone()) else { return };
         let Some(draft) = &mut self.room.draft else { return };
         self.tip_over = None;
         if let Some(i) = draft.pets.iter().position(|p| p.chat == chat) {
@@ -247,6 +250,21 @@ impl MelvenApp {
         self.join(picks, &id, window, cx);
     }
 
+    /// Uma sala nova com estas conversas, sem passar pelo diálogo.
+    pub fn found_room(&mut self, chats: [String; 2], open: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.store.head(open).map(|c| c.cwd.clone()) else { return };
+        let mut pets = vec![];
+        for (chat, agent) in self.with_agents(&chats) {
+            pets.push(newcomer(&pets, &agent, &chat));
+        }
+        let id = fresh_id("r");
+        self.talk_stop(true, cx);
+        self.talk_stop(false, cx);
+        self.room.change(|dens| found(dens, Den { id: id.clone(), name: "Room".into(), project: project.clone(), pets }));
+        self.side.show(&project);
+        self.open_in_room(open, &id, window, cx);
+    }
+
     pub(super) fn open_room_add(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.tip_over = None;
         self.room.menu = at + point(px(0.), px(14.)); // abaixo do botão
@@ -275,7 +293,7 @@ impl MelvenApp {
             if free.is_empty() {
                 continue;
             }
-            rows = rows.child(small(p.name.clone(), &d).flex_none().px(px(8.)).pt(px(8.)).pb(px(4.)));
+            rows = rows.child(small(p.name.clone(), &d).flex_none().truncate().px(px(8.)).pt(px(8.)).pb(px(4.)));
             for c in free {
                 let (chat, to) = (c.id.clone(), den.id.clone());
                 n += 1;
@@ -326,7 +344,7 @@ impl MelvenApp {
         let key = format!("seat-{}", pet.chat);
         let t = self.fx.show(&key, true, 200).unwrap_or(1.);
         let image = self.portrait(&pet, 96., window, cx);
-        let title = self.store.get(&pet.chat).map_or(String::new(), |c| cut(&c.name(), 40));
+        let title = self.store.head(&pet.chat).map_or(String::new(), |c| cut(&c.name(), 40));
         let group = SharedString::from(key.clone());
         let chat = pet.chat;
         let off = div().absolute().right_0().top_0().opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(
@@ -392,7 +410,7 @@ impl MelvenApp {
             if chats.is_empty() {
                 continue;
             }
-            list = list.child(small(p.name.clone(), &d).flex_none().px(px(8.)).pt(px(8.)).pb(px(4.)));
+            list = list.child(small(p.name.clone(), &d).flex_none().truncate().px(px(8.)).pt(px(8.)).pb(px(4.)));
             for c in chats {
                 let on = pets.iter().any(|p| p.chat == c.id);
                 let off = !on && pets.len() >= MOST;
@@ -473,12 +491,12 @@ impl MelvenApp {
         let bring = self.room.bring.clone()?;
         let _shade = ds::faded(fade);
         let d = ds(cx);
-        let name = |id: &String| self.store.get(id).map_or(String::new(), |c| cut(&c.name(), 40));
+        let name = |id: &String| self.store.head(id).map_or(String::new(), |c| cut(&c.name(), 40));
         let (title, text, yes) = match &bring.chats[..] {
             [one] => {
                 let room = self.room.owner(one);
                 let place = room.map_or(String::new(), |r| {
-                    let project = self.store.project(&r.project).map_or("", |p| &p.name);
+                    let project = self.store.project(&r.project).map_or(String::new(), |p| cut(&p.name, 40));
                     format!("the room “{}”, in {project}", r.name)
                 });
                 let text = format!("“{}” is already in {place}. If you bring it here, it leaves that room. The conversation itself does not change.", name(one));
