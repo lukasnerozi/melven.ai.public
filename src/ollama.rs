@@ -125,7 +125,7 @@ impl Sum {
             }
         }
         let (done, total) = self.0.iter().fold((0, 0), |a, p| (a.0 + p.1, a.1 + p.2));
-        (total > 0).then(|| done as f32 / total as f32)
+        (total > 0).then_some(done as f32 / total as f32)
     }
 }
 
